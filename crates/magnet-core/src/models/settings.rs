@@ -1,18 +1,106 @@
 use serde::{Deserialize, Serialize};
 
+pub const MAX_SUGGESTIONS_COUNT: i64 = 200;
+fn default_suggestions_count() -> i64 {
+    20
+}
+fn default_browser_view() -> String {
+    "list".into()
+}
+
+/// Graph node fills, stored as RGB hex colors for each theme.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GraphNodeColors {
+    pub file_light: String,
+    pub file_dark: String,
+    pub folder_light: String,
+    pub folder_dark: String,
+}
+
+impl Default for GraphNodeColors {
+    fn default() -> Self {
+        Self {
+            file_light: "#303030".into(),
+            file_dark: "#FFFFFF".into(),
+            folder_light: "#808080".into(),
+            folder_dark: "#808080".into(),
+        }
+    }
+}
+
+/// Graph display and layout preferences. Percent values use 0–100.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GraphDisplaySettings {
+    pub node_size: u32,
+    pub link_opacity: u32,
+    pub link_strength: u32,
+    pub link_distance: u32,
+    pub repulsion: u32,
+    pub center_force: u32,
+    pub min_similarity: u32,
+    pub max_connections: u32,
+    pub max_nodes: u32,
+    pub show_labels: bool,
+    pub show_tags: bool,
+    pub show_folders: bool,
+    pub show_similarity: bool,
+    pub show_isolated: bool,
+    pub highlight_neighbors: bool,
+    pub animate_layout: bool,
+    /// Higher values make the layout transition finish sooner.
+    pub animation_speed: u32,
+    /// "type", "tag", "folder", or "cluster".
+    pub color_mode: String,
+}
+
+impl Default for GraphDisplaySettings {
+    fn default() -> Self {
+        Self {
+            node_size: 8,
+            link_opacity: 30,
+            link_strength: 50,
+            link_distance: 70,
+            repulsion: 50,
+            center_force: 20,
+            min_similarity: 15,
+            max_connections: 6,
+            max_nodes: 1000,
+            show_labels: true,
+            show_tags: true,
+            show_folders: true,
+            show_similarity: true,
+            show_isolated: true,
+            highlight_neighbors: true,
+            animate_layout: true,
+            animation_speed: 50,
+            color_mode: "tag".into(),
+        }
+    }
+}
+
 /// Persisted per-library application preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub language: String,
+    #[serde(default = "default_browser_view")]
+    pub default_browser_view: String,
     pub metadata_sync_mode: String,
     pub graph_color_preset: String,
+    #[serde(default)]
+    pub graph_node_colors: GraphNodeColors,
+    #[serde(default)]
+    pub graph_display: GraphDisplaySettings,
     pub startup_mode: String,
     pub watch_spike_notification_mode: String,
     pub snapshot_retention_count: i64,
     pub safety_lock_enabled: bool,
     #[serde(default = "default_true")]
     pub suggestions_include_root_tags: bool,
+    #[serde(default = "default_suggestions_count")]
+    pub suggestions_max_count: i64,
     pub reanalysis_trigger_mode: String,
     pub exclusion_dir_patterns: String,
     pub exclusion_file_patterns: String,
@@ -30,13 +118,17 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: "en".to_string(),
+            default_browser_view: default_browser_view(),
             metadata_sync_mode: "db_only".to_string(),
             graph_color_preset: "default".to_string(),
+            graph_node_colors: GraphNodeColors::default(),
+            graph_display: GraphDisplaySettings::default(),
             startup_mode: "minimal".to_string(),
             watch_spike_notification_mode: "silent".to_string(),
             snapshot_retention_count: 20,
             safety_lock_enabled: false,
             suggestions_include_root_tags: true,
+            suggestions_max_count: default_suggestions_count(),
             reanalysis_trigger_mode: "idle".to_string(),
             exclusion_dir_patterns: String::new(),
             exclusion_file_patterns: "._*\n.ds_store\n.localized\n.spotlight-v100\n.trashes"

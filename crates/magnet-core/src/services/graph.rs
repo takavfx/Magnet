@@ -13,14 +13,43 @@ const LOCAL_TAG_LIMIT: usize = 16;
 const LOCAL_FILE_LIMIT: usize = 24;
 type AppResult<T> = Result<T, String>;
 
-/// Build a bounded neighborhood through tags shared with one file.
+/// SQLite's data_version is comparable only on the same connection.
+/// Keep a read-only connection to avoid rebuilding the graph while idle.
+pub struct GraphChangeMonitor {
+    connection: Connection,
+    version: i64,
+}
+
+impl GraphChangeMonitor {
+    pub fn open(path: &Path) -> CoreResult<Self> {
+        let connection =
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let version = connection.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(Self {
+            connection,
+            version,
+        })
+    }
+
+    pub fn changed(&mut self) -> CoreResult<bool> {
+        let version = self
+            .connection
+            .query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        let changed = version != self.version;
+        self.version = version;
+        Ok(changed)
+    }
+}
+
+/// Build a neighborhood ranked by rarity weighted tag similarity.
 pub fn local_graph(db_path: &Path, root: &Path, file: &Path) -> CoreResult<GraphData> {
     let conn = open_library_connection(db_path)?;
     let paths = LibraryPaths::load(&conn, root)?;
     let key = paths.encode(file)?;
     let center_id = path_node_id(file);
+    let index = super::graph_similarity::SimilarityIndex::load(&conn, Some(&key))?;
     let mut graph = GraphData {
-        analysis_mode: "local".into(),
+        analysis_mode: "local-similarity".into(),
         nodes: vec![GraphNode {
             id: center_id.clone(),
             label: file
@@ -34,63 +63,41 @@ pub fn local_graph(db_path: &Path, root: &Path, file: &Path) -> CoreResult<Graph
         }],
         edges: vec![],
     };
-    let mut stmt = conn.prepare(
-        "SELECT t.id, t.name FROM files f JOIN file_tags ft ON ft.file_id = f.id
-         JOIN tags t ON t.id = ft.tag_id WHERE f.path = ?1
-         ORDER BY lower(t.name), t.id LIMIT ?2",
-    )?;
-    let tags = stmt
-        .query_map(rusqlite::params![key, LOCAL_TAG_LIMIT as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    if tags.is_empty() {
-        return Ok(graph);
-    }
-    for (id, name) in &tags {
-        let tag_id = format!("tag:{id}");
+    let mut tags = index.files.get(&key).cloned().unwrap_or_default();
+    tags.sort_by(|a, b| {
+        index
+            .tag_weight(*b)
+            .total_cmp(&index.tag_weight(*a))
+            .then_with(|| a.cmp(b))
+    });
+    tags.truncate(LOCAL_TAG_LIMIT);
+    let max_tag_weight = tags
+        .first()
+        .map_or(1., |tag| index.tag_weight(*tag))
+        .max(f64::EPSILON);
+    let tag_edge_weight =
+        |tag: i64| ((index.tag_weight(tag) / max_tag_weight) * 1000.).round() as u32;
+    for tag in &tags {
+        let id = format!("tag:{tag}");
         graph.nodes.push(GraphNode {
-            id: tag_id.clone(),
-            label: name.clone(),
+            id: id.clone(),
+            label: index.names[tag].clone(),
             node_type: "tag".into(),
             depth: Some(1),
             weight: 1,
         });
         graph.edges.push(GraphEdge {
             source: center_id.clone(),
-            target: tag_id,
+            target: id,
             edge_type: "tag-file".into(),
-            weight: 1,
+            weight: tag_edge_weight(*tag),
         });
     }
-    let placeholders = vec!["?"; tags.len()].join(",");
-    let sql = format!(
-        "SELECT f.id, f.path, COUNT(*) AS shared FROM files f
-         JOIN file_tags ft ON ft.file_id = f.id
-         LEFT JOIN file_sync_state s ON s.file_id = f.id
-         WHERE ft.tag_id IN ({placeholders}) AND f.path != ? AND f.kind = 'file'
-         AND s.missing_since IS NULL
-         GROUP BY f.id ORDER BY shared DESC, f.path LIMIT ?"
-    );
-    let mut args: Vec<rusqlite::types::Value> = tags.iter().map(|(id, _)| (*id).into()).collect();
-    args.push(key.into());
-    args.push((LOCAL_FILE_LIMIT as i64).into());
-    let mut related = conn.prepare(&sql)?;
-    let files = related
-        .query_map(params_from_iter(args), |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, u32>(2)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut links = conn.prepare("SELECT tag_id FROM file_tags WHERE file_id = ?1")?;
-    for (id, key, shared) in files {
+    for (key, score) in index.neighbors(&key, LOCAL_FILE_LIMIT, None) {
         let path = paths.decode(&key)?;
-        let node_id = path_node_id(&path);
+        let id = path_node_id(&path);
         graph.nodes.push(GraphNode {
-            id: node_id.clone(),
+            id: id.clone(),
             label: path
                 .file_name()
                 .unwrap_or_default()
@@ -98,18 +105,15 @@ pub fn local_graph(db_path: &Path, root: &Path, file: &Path) -> CoreResult<Graph
                 .into_owned(),
             node_type: "file".into(),
             depth: Some(2),
-            weight: shared,
+            weight: (score * 1000.).round() as u32,
         });
-        let ids = links
-            .query_map([id], |r| r.get::<_, i64>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (tag, _) in &tags {
-            if ids.contains(tag) {
+        for tag in &tags {
+            if index.files[&key].contains(tag) {
                 graph.edges.push(GraphEdge {
                     source: format!("tag:{tag}"),
-                    target: node_id.clone(),
+                    target: id.clone(),
                     edge_type: "tag-file".into(),
-                    weight: 1,
+                    weight: tag_edge_weight(*tag),
                 });
             }
         }
@@ -168,11 +172,173 @@ pub fn analyze_graph_with_filters(
             tag_ids,
             excluded_tag_ids,
             advanced,
+            false,
             excluded_dirs,
             excluded_files,
         )
     };
     result.map_err(CoreError::GraphAnalysis)
+}
+
+/// Build only tagged files, their directory chains, and their tag hierarchy.
+pub fn analyze_tag_paths_graph(
+    db_path: &Path,
+    library_root: &Path,
+    scope: &Path,
+    advanced: bool,
+    tag_ids: &[i64],
+    excluded_tag_ids: &[i64],
+    excluded_dirs: &[String],
+    excluded_files: &[String],
+) -> CoreResult<GraphData> {
+    let conn = open_library_connection(db_path)?;
+    let paths = LibraryPaths::load(&conn, library_root)?;
+    let mut graph = build_tag_filtered_graph(
+        &conn,
+        &paths,
+        scope,
+        tag_ids,
+        excluded_tag_ids,
+        advanced,
+        true,
+        excluded_dirs,
+        excluded_files,
+    )
+    .map_err(CoreError::GraphAnalysis)?;
+    graph.analysis_mode = if advanced {
+        "tag-paths-pagerank"
+    } else {
+        "tag-paths"
+    }
+    .into();
+    Ok(graph)
+}
+
+/// Add sparse file similarity links to the tag and path graph. Each file
+/// contributes up to six neighbors; very common tags do not generate pairs.
+pub fn analyze_similarity_graph(
+    db_path: &Path,
+    library_root: &Path,
+    scope: &Path,
+    advanced: bool,
+    tag_ids: &[i64],
+    excluded_tag_ids: &[i64],
+    excluded_dirs: &[String],
+    excluded_files: &[String],
+    display: &crate::models::settings::GraphDisplaySettings,
+) -> CoreResult<GraphData> {
+    use std::collections::HashSet;
+    let mut graph = analyze_tag_paths_graph(
+        db_path,
+        library_root,
+        scope,
+        false,
+        tag_ids,
+        excluded_tag_ids,
+        excluded_dirs,
+        excluded_files,
+    )?;
+    let conn = open_library_connection(db_path)?;
+    let paths = LibraryPaths::load(&conn, library_root)?;
+    let index = super::graph_similarity::SimilarityIndex::load(&conn, None)?;
+    let nodes: HashSet<_> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    let mut eligible = HashMap::new();
+    for key in index.files.keys() {
+        let id = path_node_id(&paths.decode(key)?);
+        if nodes.contains(id.as_str()) {
+            eligible.insert(key.clone(), id);
+        }
+    }
+    let mut pairs = HashSet::new();
+    let mut candidates = Vec::new();
+    let max_connections = display.max_connections.clamp(1, 32) as usize;
+    for (key, id) in &eligible {
+        let neighbors = index.neighbors(key, usize::MAX, Some(256));
+        for (other, score) in neighbors
+            .into_iter()
+            .filter(|(other, score)| {
+                eligible.contains_key(other) && *score >= display.min_similarity as f64 / 100.
+            })
+            .take(max_connections * 3)
+        {
+            let other_id = &eligible[&other];
+            let (a, b) = if id < other_id {
+                (id.clone(), other_id.clone())
+            } else {
+                (other_id.clone(), id.clone())
+            };
+            if pairs.insert((a.clone(), b.clone())) {
+                candidates.push((a, b, (score * 1000.).round() as u32));
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut degree: HashMap<String, usize> = HashMap::new();
+    let mut links = Vec::new();
+    for (a, b, weight) in candidates {
+        if degree.get(&a).copied().unwrap_or(0) >= max_connections
+            || degree.get(&b).copied().unwrap_or(0) >= max_connections
+        {
+            continue;
+        }
+        *degree.entry(a.clone()).or_default() += 1;
+        *degree.entry(b.clone()).or_default() += 1;
+        links.push(GraphEdge {
+            source: a,
+            target: b,
+            edge_type: "similarity".into(),
+            weight,
+        });
+    }
+    links.sort_by(|a, b| {
+        a.source
+            .cmp(&b.source)
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    graph.edges.extend(links);
+    let edges: HashMap<_, _> = graph
+        .edges
+        .iter()
+        .map(|e| {
+            (
+                (e.source.clone(), e.target.clone(), e.edge_type.clone()),
+                e.weight,
+            )
+        })
+        .collect();
+    let mut nodes: HashMap<_, _> = graph.nodes.into_iter().map(|n| (n.id.clone(), n)).collect();
+    if advanced {
+        apply_pagerank_weights(&mut nodes, &edges);
+    } else {
+        // Similarity is stored in thousandths; put structural links on the
+        // same scale before summing their strengths.
+        let strengths = edges
+            .into_iter()
+            .map(|(key, weight)| {
+                let strength = match key.2.as_str() {
+                    "similarity" => weight,
+                    "path" => weight.saturating_mul(350),
+                    "tag-hierarchy" => weight.saturating_mul(650),
+                    _ => weight.saturating_mul(850),
+                };
+                (key, strength)
+            })
+            .collect();
+        apply_degree_weights(&mut nodes, &strengths);
+    }
+    graph.nodes = nodes.into_values().collect();
+    graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
+    graph.analysis_mode = if advanced {
+        "similarity-pagerank"
+    } else {
+        "similarity"
+    }
+    .into();
+    Ok(graph)
 }
 
 /// Builds a reduced subgraph scoped to files tagged with any of `tag_ids`
@@ -187,6 +353,7 @@ fn build_tag_filtered_graph(
     tag_ids: &[i64],
     excluded_tag_ids: &[i64],
     include_advanced: bool,
+    tagged_only: bool,
     excluded_dirs: &[String],
     excluded_files: &[String],
 ) -> AppResult<GraphData> {
@@ -196,6 +363,9 @@ fn build_tag_filtered_graph(
     insert_directory_node(&mut nodes, root);
 
     let mut query = String::from("SELECT f.id, f.path FROM files f WHERE 1=1");
+    if tagged_only {
+        query.push_str(" AND EXISTS (SELECT 1 FROM file_tags ft WHERE ft.file_id = f.id)");
+    }
     for (ids, negate) in [(tag_ids, false), (excluded_tag_ids, true)] {
         if !ids.is_empty() {
             let placeholders = vec!["?"; ids.len()].join(",");
@@ -227,7 +397,7 @@ fn build_tag_filtered_graph(
         matched_file_ids.push(file_id);
     }
 
-    if !matched_file_ids.is_empty() {
+    for matched_file_ids in matched_file_ids.chunks(500) {
         let file_placeholders = matched_file_ids
             .iter()
             .map(|_| "?")
@@ -274,6 +444,9 @@ fn build_tag_filtered_graph(
         }
     }
 
+    if tagged_only {
+        include_tag_ancestors(conn, &mut nodes)?;
+    }
     add_tag_hierarchy_edges_within(conn, &mut nodes, &mut edge_weights)?;
 
     if include_advanced {
@@ -426,6 +599,54 @@ fn insert_path_chain(
             increment_edge(edge_weights, parent_id, id, "path");
         }
     }
+}
+
+/// Include the parents of relevant tags, even when no file directly uses them.
+fn include_tag_ancestors(
+    conn: &Connection,
+    nodes: &mut HashMap<String, GraphNode>,
+) -> AppResult<()> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT r.parent_tag_id, r.child_tag_id, t.name
+         FROM tag_relations r JOIN tags t ON t.id = r.parent_tag_id",
+        )
+        .map_err(|e| format!("failed to prepare tag ancestors: {e}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(|e| format!("failed to query tag ancestors: {e}"))?;
+    let relations = rows
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to read tag ancestors: {e}"))?;
+    loop {
+        let mut changed = false;
+        for (parent, child, name) in &relations {
+            let parent_id = format!("tag:{parent}");
+            if nodes.contains_key(&format!("tag:{child}")) && !nodes.contains_key(&parent_id) {
+                nodes.insert(
+                    parent_id.clone(),
+                    GraphNode {
+                        id: parent_id,
+                        label: name.clone(),
+                        node_type: "tag".into(),
+                        depth: None,
+                        weight: 0,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Like `add_tag_hierarchy_edges`, but only links tag nodes that already
@@ -686,16 +907,24 @@ fn apply_pagerank_weights(
     let mut outgoing_weight = vec![0.0_f64; n];
     let mut incoming: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
 
-    for ((source, target, _edge_type), weight) in edges {
+    for ((source, target, edge_type), weight) in edges {
         let Some(&source_index) = index_by_id.get(source) else {
             continue;
         };
         let Some(&target_index) = index_by_id.get(target) else {
             continue;
         };
-        let edge_weight = *weight as f64;
+        let edge_weight = if edge_type == "similarity" {
+            *weight as f64 / 1000.
+        } else {
+            *weight as f64
+        };
         outgoing_weight[source_index] += edge_weight;
         incoming[target_index].push((source_index, edge_weight));
+        if edge_type == "similarity" {
+            outgoing_weight[target_index] += edge_weight;
+            incoming[source_index].push((target_index, edge_weight));
+        }
     }
 
     let node_count = n as f64;

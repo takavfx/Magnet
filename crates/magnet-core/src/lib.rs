@@ -252,6 +252,26 @@ impl MagnetCore {
         )
     }
 
+    /// Browse files recursively from the filesystem, whether indexed or not.
+    pub fn browse_subfolders(
+        &self,
+        path: Option<&str>,
+        search: Option<&str>,
+        selected_tag_ids: &[i64],
+        excluded_tag_ids: &[i64],
+        filter_mode: TagFilterMode,
+    ) -> CoreResult<Vec<FileEntry>> {
+        services::filesystem::browse_subfolders(
+            &self.require_root()?,
+            &self.active_db_path()?,
+            path,
+            search,
+            selected_tag_ids,
+            excluded_tag_ids,
+            filter_mode,
+        )
+    }
+
     pub fn get_file_preview(&self, path: &str) -> CoreResult<FilePreview> {
         let root = self.require_root()?;
         let mut preview = services::filesystem::get_file_preview(&root, path)?;
@@ -324,6 +344,26 @@ impl MagnetCore {
         tag_ids: &[i64],
         excluded_tag_ids: &[i64],
     ) -> CoreResult<GraphData> {
+        self.analyze_graph_mode(path, advanced, tag_ids, excluded_tag_ids, false)
+    }
+
+    pub fn analyze_tag_paths_graph(
+        &self,
+        path: Option<&str>,
+        advanced: bool,
+        tag_ids: &[i64],
+        excluded_tag_ids: &[i64],
+    ) -> CoreResult<GraphData> {
+        self.analyze_graph_mode(path, advanced, tag_ids, excluded_tag_ids, true)
+    }
+
+    pub fn analyze_similarity_graph(
+        &self,
+        path: Option<&str>,
+        advanced: bool,
+        tag_ids: &[i64],
+        excluded_tag_ids: &[i64],
+    ) -> CoreResult<GraphData> {
         let root = self.require_root()?;
         let scope = match path {
             Some(path) => paths::canonicalize_within_root(&root, path)?,
@@ -336,7 +376,45 @@ impl MagnetCore {
             )));
         }
         let settings = self.get_settings()?;
-        services::graph::analyze_graph_with_filters(
+        services::graph::analyze_similarity_graph(
+            &self.active_db_path()?,
+            &root,
+            &scope,
+            advanced,
+            tag_ids,
+            excluded_tag_ids,
+            &patterns::parse_patterns(&settings.exclusion_dir_patterns),
+            &patterns::parse_patterns(&settings.exclusion_file_patterns),
+            &settings.graph_display,
+        )
+    }
+
+    fn analyze_graph_mode(
+        &self,
+        path: Option<&str>,
+        advanced: bool,
+        tag_ids: &[i64],
+        excluded_tag_ids: &[i64],
+        tagged_only: bool,
+    ) -> CoreResult<GraphData> {
+        let root = self.require_root()?;
+        let scope = match path {
+            Some(path) => paths::canonicalize_within_root(&root, path)?,
+            None => root.clone(),
+        };
+        if !scope.is_dir() {
+            return Err(CoreError::InvalidPath(format!(
+                "graph scope is not a directory: {}",
+                scope.display()
+            )));
+        }
+        let settings = self.get_settings()?;
+        let analyze = if tagged_only {
+            services::graph::analyze_tag_paths_graph
+        } else {
+            services::graph::analyze_graph_with_filters
+        };
+        analyze(
             &self.active_db_path()?,
             &root,
             &scope,

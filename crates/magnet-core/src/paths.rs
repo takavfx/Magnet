@@ -34,20 +34,21 @@ impl CorePaths {
 
 /// Expands a leading `~` or `~/` to the current user's home directory.
 pub fn resolve_user_path(raw: &str) -> CoreResult<PathBuf> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    // Spaces at either end can be part of a real filename. In particular,
+    // trimming an absolute path changes its final component.
+    if raw.is_empty() {
         return Err(CoreError::InvalidPath("path cannot be empty".to_string()));
     }
-    if trimmed == "~" || trimmed.starts_with("~/") || trimmed.starts_with("~\\") {
+    if raw == "~" || raw.starts_with("~/") || raw.starts_with("~\\") {
         let home = dirs::home_dir().ok_or_else(|| {
             CoreError::InvalidPath("failed to resolve user home directory".to_string())
         })?;
-        if trimmed == "~" {
+        if raw == "~" {
             return Ok(home);
         }
-        return Ok(home.join(&trimmed[2..]));
+        return Ok(home.join(&raw[2..]));
     }
-    Ok(PathBuf::from(trimmed))
+    Ok(PathBuf::from(raw))
 }
 
 /// Canonicalizes `raw` and verifies it points to an existing directory.

@@ -5,3 +5,4 @@ pub mod tag_tree;
 pub mod tags;
 
 pub mod graph;
+mod graph_similarity;

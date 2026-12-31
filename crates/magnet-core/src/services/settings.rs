@@ -3,7 +3,9 @@ use crate::db::{
     open_registry_connection, read_setting, unix_now, upsert_setting,
 };
 use crate::error::{CoreError, CoreResult};
-use crate::models::settings::{AppSettings, Library, LibraryHealthReport};
+use crate::models::settings::{
+    AppSettings, GraphDisplaySettings, GraphNodeColors, Library, LibraryHealthReport,
+};
 use crate::paths::slugify;
 use rusqlite::params;
 use std::path::{Path, PathBuf};
@@ -23,13 +25,37 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(default))
     };
+    let color_version = read_setting(&conn, "graph_node_colors_version")?;
+    let file_dark = read_setting(&conn, "graph_file_dark")?
+        .unwrap_or(defaults.graph_node_colors.file_dark.clone());
+    // Earlier versions saved black as the dark theme default.
+    let file_dark = if color_version.is_none() && file_dark.eq_ignore_ascii_case("#000000") {
+        defaults.graph_node_colors.file_dark.clone()
+    } else {
+        file_dark
+    };
 
     Ok(AppSettings {
         language: read_setting(&conn, "language")?.unwrap_or(defaults.language),
+        default_browser_view: read_setting(&conn, "default_browser_view")?
+            .filter(|v| matches!(v.as_str(), "icons" | "list" | "gallery"))
+            .unwrap_or(defaults.default_browser_view),
         metadata_sync_mode: read_setting(&conn, "metadata_sync_mode")?
             .unwrap_or(defaults.metadata_sync_mode),
         graph_color_preset: read_setting(&conn, "graph_color_preset")?
             .unwrap_or(defaults.graph_color_preset),
+        graph_node_colors: GraphNodeColors {
+            file_light: read_setting(&conn, "graph_file_light")?
+                .unwrap_or(defaults.graph_node_colors.file_light),
+            file_dark,
+            folder_light: read_setting(&conn, "graph_folder_light")?
+                .unwrap_or(defaults.graph_node_colors.folder_light),
+            folder_dark: read_setting(&conn, "graph_folder_dark")?
+                .unwrap_or(defaults.graph_node_colors.folder_dark),
+        },
+        graph_display: read_setting(&conn, "graph_display")?
+            .and_then(|value| serde_json::from_str::<GraphDisplaySettings>(&value).ok())
+            .unwrap_or_default(),
         startup_mode: read_setting(&conn, "startup_mode")?.unwrap_or(defaults.startup_mode),
         watch_spike_notification_mode: read_setting(&conn, "watch_spike_notification_mode")?
             .unwrap_or(defaults.watch_spike_notification_mode),
@@ -42,6 +68,8 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
             "suggestions_include_root_tags",
             defaults.suggestions_include_root_tags,
         )?,
+        suggestions_max_count: read_i64("suggestions_max_count", defaults.suggestions_max_count)?
+            .clamp(0, crate::models::settings::MAX_SUGGESTIONS_COUNT),
         reanalysis_trigger_mode: read_setting(&conn, "reanalysis_trigger_mode")?
             .unwrap_or(defaults.reanalysis_trigger_mode),
         exclusion_dir_patterns: read_setting(&conn, "exclusion_dir_patterns")?
@@ -57,13 +85,64 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
 }
 
 pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSettings> {
-    let conn = open_library_connection(db_path)?;
+    let graph = &next.graph_display;
+    if !(2..=32).contains(&graph.node_size)
+        || [
+            graph.link_opacity,
+            graph.link_strength,
+            graph.link_distance,
+            graph.repulsion,
+            graph.center_force,
+            graph.min_similarity,
+        ]
+        .iter()
+        .any(|v| *v > 100)
+        || !(1..=32).contains(&graph.max_connections)
+        || !(50..=5000).contains(&graph.max_nodes)
+        || !(10..=100).contains(&graph.animation_speed)
+        || !matches!(
+            graph.color_mode.as_str(),
+            "type" | "tag" | "folder" | "cluster"
+        )
+    {
+        return Err(CoreError::InvalidInput(
+            "Invalid graph display settings".into(),
+        ));
+    }
+    if !matches!(
+        next.default_browser_view.as_str(),
+        "icons" | "list" | "gallery"
+    ) {
+        return Err(CoreError::InvalidInput(
+            "Invalid default browser view".into(),
+        ));
+    }
+    if !(0..=crate::models::settings::MAX_SUGGESTIONS_COUNT).contains(&next.suggestions_max_count) {
+        return Err(CoreError::InvalidInput("Invalid suggestions count".into()));
+    }
+    let mut conn = open_library_connection(db_path)?;
+    let tx = conn.transaction()?;
     let bool_str = |v: bool| if v { "true" } else { "false" };
 
     let pairs = [
         ("language", next.language.as_str()),
+        ("default_browser_view", next.default_browser_view.as_str()),
         ("metadata_sync_mode", next.metadata_sync_mode.as_str()),
         ("graph_color_preset", next.graph_color_preset.as_str()),
+        ("graph_node_colors_version", "1"),
+        (
+            "graph_file_light",
+            next.graph_node_colors.file_light.as_str(),
+        ),
+        ("graph_file_dark", next.graph_node_colors.file_dark.as_str()),
+        (
+            "graph_folder_light",
+            next.graph_node_colors.folder_light.as_str(),
+        ),
+        (
+            "graph_folder_dark",
+            next.graph_node_colors.folder_dark.as_str(),
+        ),
         ("startup_mode", next.startup_mode.as_str()),
         (
             "watch_spike_notification_mode",
@@ -92,19 +171,30 @@ pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSett
     ];
 
     for (key, value) in pairs {
-        upsert_setting(&conn, key, value)?;
+        upsert_setting(&tx, key, value)?;
     }
     upsert_setting(
-        &conn,
+        &tx,
+        "graph_display",
+        &serde_json::to_string(graph).map_err(|e| CoreError::InvalidInput(e.to_string()))?,
+    )?;
+    upsert_setting(
+        &tx,
+        "suggestions_max_count",
+        &next.suggestions_max_count.to_string(),
+    )?;
+    upsert_setting(
+        &tx,
         "snapshot_retention_count",
         &next.snapshot_retention_count.to_string(),
     )?;
     upsert_setting(
-        &conn,
+        &tx,
         "orphan_retention_days",
         &next.orphan_retention_days.to_string(),
     )?;
 
+    tx.commit()?;
     drop(conn);
     get_settings(db_path)
 }

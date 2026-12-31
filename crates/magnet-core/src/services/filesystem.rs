@@ -207,6 +207,7 @@ pub fn browse_directory(
             &excluded_dirs,
             &excluded_files,
             db_path,
+            Some(MAX_RECURSIVE_SCAN_ENTRIES),
         )
     } else {
         collect_entries_flat(
@@ -236,6 +237,52 @@ pub fn browse_directory(
             .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
     });
 
+    Ok(entries)
+}
+
+/// List files in a folder and all its descendants, including files not yet indexed.
+pub fn browse_subfolders(
+    root: &Path,
+    db_path: &Path,
+    path: Option<&str>,
+    search: Option<&str>,
+    selected_tag_ids: &[i64],
+    excluded_tag_ids: &[i64],
+    filter_mode: TagFilterMode,
+) -> CoreResult<Vec<FileEntry>> {
+    let directory = match path {
+        Some(raw) => canonicalize_within_root(root, raw)?,
+        None => root.to_path_buf(),
+    };
+    if !directory.is_dir() {
+        return Err(CoreError::InvalidPath(format!(
+            "requested path is not a directory: {}", directory.display()
+        )));
+    }
+    let filter = search.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let (excluded_dirs, excluded_files) = read_exclusion_patterns(db_path);
+    let mut entries = collect_entries_recursive(
+        &directory, &filter, &excluded_dirs, &excluded_files, db_path, None,
+    );
+    if !selected_tag_ids.is_empty() || !excluded_tag_ids.is_empty() {
+        let conn = open_library_connection(db_path)?;
+        let paths = LibraryPaths::load(&conn, root)?;
+        let included = if selected_tag_ids.is_empty() {
+            None
+        } else {
+            Some(filter_tagged_paths(&conn, selected_tag_ids, filter_mode)?)
+        };
+        let excluded = if excluded_tag_ids.is_empty() {
+            HashSet::new()
+        } else {
+            filter_tagged_paths(&conn, excluded_tag_ids, TagFilterMode::Or)?
+        };
+        entries.retain(|entry| {
+            let Ok(key) = paths.encode(Path::new(&entry.path)) else { return false };
+            included.as_ref().is_none_or(|set| set.contains(&key)) && !excluded.contains(&key)
+        });
+    }
+    entries.sort_by_cached_key(|entry| (entry.name.to_lowercase(), entry.path.clone()));
     Ok(entries)
 }
 
@@ -350,13 +397,14 @@ fn collect_entries_recursive(
     excluded_dirs: &[String],
     excluded_files: &[String],
     db_path: &Path,
+    limit: Option<usize>,
 ) -> Vec<FileEntry> {
     let mut entries = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     let mut visited = 0usize;
 
     while let Some(current) = stack.pop() {
-        if visited >= MAX_RECURSIVE_SCAN_ENTRIES {
+        if limit.is_some_and(|limit| visited >= limit) {
             break;
         }
         let Ok(read) = fs::read_dir(&current).map_err(|err| {
@@ -367,7 +415,7 @@ fn collect_entries_recursive(
         };
 
         for result in read {
-            if visited >= MAX_RECURSIVE_SCAN_ENTRIES {
+            if limit.is_some_and(|limit| visited >= limit) {
                 break;
             }
             let Ok(item) = result else { continue };
