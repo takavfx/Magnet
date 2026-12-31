@@ -1,6 +1,8 @@
 pub mod browser;
 pub mod browser_tabs;
 pub mod graph;
+mod graph_layout;
+mod graph_settings;
 mod local_graph;
 mod missing_files;
 pub mod settings;
@@ -65,6 +67,37 @@ pub(crate) fn tag_color(color: Option<&str>) -> Option<gpui_kit::gpui::Hsla> {
         .map(|value| rgb(value).into())
 }
 
+#[derive(Default)]
+pub(crate) struct GraphAppearance(pub magnet_core::models::settings::GraphNodeColors);
+
+impl gpui_kit::gpui::Global for GraphAppearance {}
+
+pub(crate) fn set_graph_appearance(
+    colors: &magnet_core::models::settings::GraphNodeColors,
+    cx: &mut gpui_kit::gpui::App,
+) {
+    if cx
+        .try_global::<GraphAppearance>()
+        .is_none_or(|current| current.0 != *colors)
+    {
+        cx.set_global(GraphAppearance(colors.clone()));
+    }
+}
+
+pub(crate) fn graph_node_color(kind: &str, cx: &gpui_kit::gpui::App) -> gpui_kit::gpui::Hsla {
+    use gpui_kit::component::ActiveTheme as _;
+    let defaults = GraphAppearance::default();
+    let colors = &cx.try_global::<GraphAppearance>().unwrap_or(&defaults).0;
+    let dark = cx.theme().is_dark();
+    let hex = match (kind, dark) {
+        ("directory", true) => &colors.folder_dark,
+        ("directory", false) => &colors.folder_light,
+        (_, true) => &colors.file_dark,
+        (_, false) => &colors.file_light,
+    };
+    tag_color(Some(hex)).unwrap_or(cx.theme().muted_foreground)
+}
+
 pub(crate) fn visible_tag_tree(
     tree: impl IntoIterator<Item = magnet_core::models::tag::TagTreeNode>,
     closed: &std::collections::HashSet<i64>,
@@ -84,15 +117,20 @@ pub(crate) fn visible_tag_tree(
 
 /// The toolbar sits flush below the workspace tabs on every page.
 pub(crate) fn toolbar_frame(
-    toolbar: impl gpui_kit::gpui::IntoElement,
+    toolbar: gpui_kit::component::toolbar::Toolbar,
     cx: &gpui_kit::gpui::App,
 ) -> impl gpui_kit::gpui::IntoElement {
-    use gpui_kit::{component::ActiveTheme as _, gpui::*};
+    use gpui_kit::{
+        component::{ActiveTheme as _, Sizable as _},
+        gpui::*,
+    };
     div()
         .min_w_0()
+        .h(px(40.))
+        .flex_shrink_0()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(toolbar)
+        .child(toolbar.small().w_full().h_full())
 }
 
 /// Render library tags consistently with the Kit's Tag component.
@@ -105,8 +143,15 @@ pub(crate) fn tag_chip(name: &str, color: Option<&str>) -> gpui_kit::component::
     } else {
         Tag::secondary().outline()
     };
-    tag.small().rounded(px(4.)).px_2().child(name.to_owned())
+    tag.small()
+        .text_size(px(12.))
+        .rounded(px(4.))
+        .px(px(6.))
+        .py(px(1.))
+        .child(name.to_owned())
 }
+
+pub(crate) const TAG_TREE_ROW_HEIGHT: gpui_kit::gpui::Pixels = gpui_kit::gpui::px(24.);
 
 /// Shared presentation for tag tree rows in the sidebar and Tag Manager.
 pub(crate) fn tag_tree_label(

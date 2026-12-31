@@ -1,6 +1,6 @@
 use gpui_kit::base::{Side, h_flex};
 use gpui_kit::component::{
-    ActiveTheme, Icon, Root, Sizable as _, Theme, ThemeMode, WindowExt,
+    ActiveTheme, Icon, Root, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dock::{
@@ -14,16 +14,19 @@ use gpui_kit::prelude::FluentBuilder;
 use magnet_core::MagnetCore;
 use std::{collections::HashMap, sync::Arc};
 
+use crate::appearance::ThemePreference;
 use crate::assets::AppAssets;
 use crate::menu;
 use crate::pages::browser_tabs::BrowserTabs;
 use crate::pages::control;
-use crate::pages::graph::GraphPage;
+use crate::pages::graph::{GraphNavigation, GraphPage};
 use crate::pages::settings::SettingsPage;
 use crate::pages::tags::TagsPage;
 use crate::pages::*;
 use crate::wizard::{LibraryWizard, WizardMode};
-use crate::workspace::{WorkspaceContent, WorkspacePanel, panel_for, register_workspace_panel};
+use crate::workspace::{
+    InspectorContext, WorkspaceContent, WorkspacePanel, panel_for, register_workspace_panel,
+};
 use crate::workspace_state::{SavedWindow, WorkspaceState};
 
 pub fn run() {
@@ -32,12 +35,13 @@ pub fn run() {
         init(cx);
         menu::set_menu(cx);
 
-        Theme::change(ThemeMode::Dark, None, cx);
-
-        let mut options = WindowOptions::default();
+        let mut options = TitleBar::window_options();
         if let Ok(paths) = magnet_core::paths::CorePaths::resolve_default() {
+            ThemePreference::load(&paths.data_dir).apply(cx);
             options.window_bounds =
                 WorkspaceState::load(&paths.data_dir).and_then(|state| state.window.bounds());
+        } else {
+            ThemePreference::default().apply(cx);
         }
         gpui_kit::open_window(options, cx, |window, cx| {
             cx.new(|cx| AppRoot::new(window, cx))
@@ -55,13 +59,18 @@ pub(crate) struct AppRoot {
     startup_error: Option<String>,
     settings: AppSettings,
     current_page: Page,
+    inspector_context: Entity<InspectorContext>,
     browser_page: Entity<BrowserTabs>,
     _browser_subscription: Subscription,
     tags_page: Entity<TagsPage>,
     settings_page: Entity<SettingsPage>,
+    settings_window: Option<AnyWindowHandle>,
+    settings_opening: bool,
     graph_page: Entity<GraphPage>,
     _graph_subscription: Subscription,
+    _graph_navigation_subscription: Subscription,
     _quit_subscription: Subscription,
+    _appearance_subscription: Subscription,
     dock: Entity<DockArea>,
     panels: [Entity<WorkspacePanel>; 4],
     browser_panels: HashMap<u64, Entity<WorkspacePanel>>,
@@ -69,9 +78,7 @@ pub(crate) struct AppRoot {
     _dock_subscription: Subscription,
     _skin: std::rc::Rc<DockSkin>,
     compact_sidebar: bool,
-    compact_inspector: bool,
     sidebar_before_compact: Option<bool>,
-    inspector_before_compact: Option<bool>,
 }
 
 pub(crate) fn app_entity(window: &Window, cx: &App) -> Option<Entity<AppRoot>> {
@@ -96,7 +103,92 @@ pub(crate) fn update_app(
     }
 }
 
+struct SettingsWindow {
+    page: Entity<SettingsPage>,
+    _subscription: Subscription,
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(cx.theme().background)
+            .child(TitleBar::new().child("Settings"))
+            .child(div().flex_1().min_h_0().child(self.page.clone()))
+    }
+}
+
 impl AppRoot {
+    pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window {
+            if cx
+                .update_window(handle, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                return;
+            }
+            self.settings_window = None;
+        }
+        if self.settings_opening {
+            return;
+        }
+        self.settings_opening = true;
+        let core = self.core.clone();
+        let main = window.window_handle();
+        let bounds = Bounds::centered(None, size(px(920.), px(680.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..TitleBar::window_options()
+        };
+        let task = gpui_kit::open_window(options, cx, move |window, cx| {
+            let page = cx.new(|cx| {
+                let mut page = SettingsPage::new(core, window, cx);
+                page.set_main_window(main);
+                page
+            });
+            cx.new(|cx| SettingsWindow {
+                _subscription: cx.observe(&page, |_, _, cx| cx.notify()),
+                page,
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_opening = false;
+                match result {
+                    Ok((handle, _)) => this.settings_window = Some(handle),
+                    Err(error) => eprintln!("Failed to open settings: {error}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_page
+            .update(cx, |page, cx| page.refresh(window, cx));
+        self.browser_page.update(cx, |tabs, cx| {
+            tabs.refresh_if_library_changed(cx);
+            tabs.refresh_tag_metadata(cx);
+        });
+        self.tags_page.update(cx, |page, cx| page.refresh(cx));
+        self.graph_page.update(cx, |page, cx| page.refresh(cx));
+        cx.notify();
+    }
+
+    pub(crate) fn preferences_changed(&mut self, cx: &mut Context<Self>) {
+        self.browser_page
+            .update(cx, |tabs, cx| tabs.refresh_tag_metadata(cx));
+        self.graph_page.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+    pub(crate) fn layout_storage_dir(&self) -> Option<std::path::PathBuf> {
+        self.core.as_ref().map(|core| core.data_dir().to_path_buf())
+    }
+
     fn update_scan_icon(&self) {
         #[cfg(target_os = "macos")]
         {
@@ -135,6 +227,10 @@ impl AppRoot {
         cx.notify();
     }
 
+    pub(crate) fn sidebar_collapsed(&self) -> bool {
+        self.settings.sidebar_collapsed
+    }
+
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (core, startup_error) = match MagnetCore::open_default() {
             Ok(core) => (Some(Arc::new(core)), None),
@@ -149,6 +245,9 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if ThemePreference::current(cx) == ThemePreference::System {
+            Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
+        }
         let saved = core
             .as_ref()
             .and_then(|core| WorkspaceState::load(core.data_dir()));
@@ -181,7 +280,28 @@ impl AppRoot {
         let tags_page = cx.new(|cx| TagsPage::new(core.clone(), window, cx));
         let graph_page = cx.new(|cx| GraphPage::new(core.clone(), window, cx));
         let graph_subscription = cx.observe(&graph_page, |_, _, cx| cx.notify());
+        let graph_navigation_subscription = cx.subscribe_in(
+            &graph_page,
+            window,
+            |this: &mut AppRoot, _, event: &GraphNavigation, window, cx| {
+                this.browser_page.update(cx, |tabs, cx| match event {
+                    GraphNavigation::File(path) => tabs.open_file_tab(path.clone(), window, cx),
+                    GraphNavigation::Folder(path) => tabs.open_folder_tab(path.clone(), window, cx),
+                    GraphNavigation::Tag(id) => tabs.open_tag_tab(*id, window, cx),
+                });
+                this.sync_browser_panels(window, cx);
+            },
+        );
         let settings_page = cx.new(|cx| SettingsPage::new(core.clone(), window, cx));
+        let inspector_context = cx.new(|_| {
+            InspectorContext(saved.as_ref().map_or(Page::Browser, |state| {
+                if state.page == Page::Settings {
+                    Page::Browser
+                } else {
+                    state.page
+                }
+            }))
+        });
         let panels = [
             cx.new(|cx| {
                 WorkspacePanel::new(
@@ -199,8 +319,11 @@ impl AppRoot {
         let inspector_panel = cx.new(|cx| {
             WorkspacePanel::new(
                 WorkspaceContent::Inspector {
+                    context: inspector_context.clone(),
                     tabs: browser_page.clone(),
                     graph: graph_page.clone(),
+                    tags: tags_page.clone(),
+                    settings: settings_page.clone(),
                 },
                 cx,
             )
@@ -208,6 +331,7 @@ impl AppRoot {
         let local_graph_panel = cx.new(|cx| {
             WorkspacePanel::new(
                 WorkspaceContent::LocalGraph {
+                    context: inspector_context.clone(),
                     tabs: browser_page.clone(),
                     graph: graph_page.clone(),
                 },
@@ -230,25 +354,14 @@ impl AppRoot {
             browser_panels.insert(*id, panel);
         }
         skin.set_close_button_visible(true, cx);
+        skin.set_split_divider_line_visible(true, cx);
         dock.update(cx, |area, cx| {
-            let center = panels.iter().fold(DockLayout::tabs(), |layout, panel| {
-                layout.panel_view(panel_handle(panel.clone()), cx)
-            });
+            let center = panels[..3]
+                .iter()
+                .fold(DockLayout::tabs(), |layout, panel| {
+                    layout.panel_view(panel_handle(panel.clone()), cx)
+                });
             area.set_center(center, window, cx);
-            let right = DockLayout::v_split()
-                .child(
-                    DockLayout::tabs().panel_view(panel_handle(inspector_panel.clone()), cx),
-                    None,
-                )
-                .child(
-                    DockLayout::tabs().panel_view(panel_handle(local_graph_panel.clone()), cx),
-                    Some(px(300.)),
-                );
-            area.set_dock(DockPlacement::Right, right, window, cx);
-            area.set_dock_size(DockPlacement::Right, px(260.), window, cx);
-            if window.viewport_size().width < px(950.) && area.is_dock_open(DockPlacement::Right) {
-                area.toggle_dock(DockPlacement::Right, window, cx);
-            }
         });
         if let Some(state) = saved.as_ref() {
             for (&id, panel) in &browser_panels {
@@ -265,6 +378,35 @@ impl AppRoot {
             }
             dock.update(cx, |area, cx| {
                 let _ = area.load(state.dock.clone(), window, cx);
+                // Settings used to be a workspace tab; it now opens in its own window.
+                area.remove_panel(panels[3].clone(), window, cx);
+                // Older workspaces stored these as window-wide docks.
+                area.remove_panel(inspector_panel.clone(), window, cx);
+                area.remove_panel(local_graph_panel.clone(), window, cx);
+                let mut right_panels = Vec::new();
+                if let Some(tree) = area.layout(DockPlacement::Right) {
+                    tree.root().walk(&mut |node| {
+                        if let PaneRef::Tabs { panels, .. } = node.kind() {
+                            right_panels.extend(panels.iter().copied());
+                        }
+                    });
+                }
+                area.remove_dock(DockPlacement::Right, window, cx);
+                for panel in panels.iter().chain(browser_panels.values()) {
+                    if panel.entity_id() == panels[3].entity_id() {
+                        continue;
+                    }
+                    let id = PanelId::from(panel.entity_id());
+                    if right_panels.contains(&id) && area.panel(id).is_none() {
+                        area.add_panel_view(
+                            panel_handle(panel.clone()),
+                            DockPlacement::Center,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             });
         }
         let dock_subscription =
@@ -274,7 +416,12 @@ impl AppRoot {
                 }
             });
         let active_panels = active_workspace_panels(dock.read(cx));
-        let current_page = saved.as_ref().map_or(Page::Browser, |state| state.page);
+        let current_page = saved
+            .as_ref()
+            .map_or(Page::Browser, |state| match state.page {
+                Page::Settings => Page::Browser,
+                page => page,
+            });
         if current_page == Page::Graph {
             graph_page.update(cx, |graph, cx| graph.set_active(true, cx));
         }
@@ -287,7 +434,12 @@ impl AppRoot {
             async {}
         });
         window.on_window_should_close(cx, move |window, cx| {
-            let _ = root.update(cx, |root, cx| root.save_workspace(window, cx));
+            let _ = root.update(cx, |root, cx| {
+                root.save_workspace(window, cx);
+                if let Some(settings) = root.settings_window.take() {
+                    let _ = cx.update_window(settings, |_, window, _| window.remove_window());
+                }
+            });
             true
         });
         let executor = cx.background_executor().clone();
@@ -307,6 +459,11 @@ impl AppRoot {
             }
         })
         .detach();
+        let appearance_subscription = window.observe_window_appearance(|window, cx| {
+            if ThemePreference::current(cx) == ThemePreference::System {
+                Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
+            }
+        });
         Self {
             core: core.clone(),
             startup_error,
@@ -318,13 +475,18 @@ impl AppRoot {
                     }),
             },
             current_page,
+            inspector_context,
             browser_page,
             _browser_subscription: browser_subscription,
             tags_page,
             graph_page,
             _graph_subscription: graph_subscription,
+            _graph_navigation_subscription: graph_navigation_subscription,
             _quit_subscription: quit_subscription,
+            _appearance_subscription: appearance_subscription,
             settings_page,
+            settings_window: None,
+            settings_opening: false,
             dock,
             panels,
             browser_panels,
@@ -332,9 +494,7 @@ impl AppRoot {
             _dock_subscription: dock_subscription,
             _skin: skin,
             compact_sidebar: window.viewport_size().width < px(760.),
-            compact_inspector: window.viewport_size().width < px(950.),
             sidebar_before_compact: (window.viewport_size().width < px(760.)).then_some(false),
-            inspector_before_compact: (window.viewport_size().width < px(950.)).then_some(true),
         }
     }
 
@@ -372,10 +532,46 @@ impl AppRoot {
         self.graph_page.update(cx, |page, cx| page.refresh(cx));
         self.settings_page
             .update(cx, |page, cx| page.refresh(window, cx));
+        if let Some(handle) = self.settings_window.and_then(|h| h.downcast::<Root>()) {
+            let _ = handle.update(cx, |root, window, cx| {
+                if let Ok(settings) = root.view().clone().downcast::<SettingsWindow>() {
+                    settings.update(cx, |settings, cx| {
+                        settings
+                            .page
+                            .update(cx, |page, cx| page.refresh(window, cx));
+                    });
+                }
+            });
+        }
         cx.notify();
     }
 
-    fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_new_browser_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.browser_page
+            .update(cx, |tabs, cx| tabs.add(window, cx));
+        self.sync_browser_panels(window, cx);
+    }
+
+    pub(crate) fn page_is_open(&self, page: Page, cx: &App) -> bool {
+        self.dock
+            .read(cx)
+            .panel(PanelId::from(self.panels[panel_for(page)].entity_id()))
+            .is_some()
+    }
+
+    pub(crate) fn edit_tag(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.tags_page.update(cx, |page, cx| {
+            page.refresh(cx);
+            page.select(id, window, cx);
+        });
+        self.set_page(Page::Tags, window, cx);
+    }
+
+    pub(crate) fn set_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == Page::Settings {
+            self.open_settings(window, cx);
+            return;
+        }
         let panel = if page == Page::Browser {
             self.browser_panels
                 .get(&self.browser_page.read(cx).active_id())
@@ -438,6 +634,20 @@ impl AppRoot {
             .find(|page| PanelId::from(self.panels[panel_for(*page)].entity_id()) == id)
     }
 
+    pub(crate) fn toggle_current_inspector(&mut self, cx: &mut Context<Self>) {
+        let panel = if self.current_page == Page::Browser {
+            self.browser_panels
+                .get(&self.browser_page.read(cx).active_id())
+                .cloned()
+        } else {
+            Some(self.panels[panel_for(self.current_page)].clone())
+        };
+        if let Some(panel) = panel {
+            panel.update(cx, |panel, cx| panel.toggle_inspector(cx));
+        }
+        cx.notify();
+    }
+
     fn sync_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active = active_workspace_panels(self.dock.read(cx));
         let removed: Vec<_> = self
@@ -493,6 +703,10 @@ impl AppRoot {
             let was_graph = self.current_page == Page::Graph;
             let refresh_suggestions = matches!(self.current_page, Page::Tags | Page::Settings);
             self.current_page = page;
+            self.inspector_context.update(cx, |context, cx| {
+                context.0 = page;
+                cx.notify();
+            });
             if refresh_suggestions {
                 self.browser_page
                     .update(cx, |tabs, cx| tabs.refresh_tag_metadata(cx));
@@ -538,15 +752,12 @@ fn active_workspace_panels(dock: &DockArea) -> Vec<PanelId> {
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact_sidebar = window.viewport_size().width < px(760.);
-        let compact_inspector = window.viewport_size().width < px(950.);
-        if self.compact_sidebar != compact_sidebar || self.compact_inspector != compact_inspector {
+        if self.compact_sidebar != compact_sidebar {
             let sidebar_changed = self.compact_sidebar != compact_sidebar;
-            let inspector_changed = self.compact_inspector != compact_inspector;
             self.compact_sidebar = compact_sidebar;
-            self.compact_inspector = compact_inspector;
             let main = window.window_handle();
             cx.defer(move |cx| {
-                update_app(main, cx, |root, window, cx| {
+                update_app(main, cx, |root, _, cx| {
                     if sidebar_changed && compact_sidebar {
                         if root.sidebar_before_compact.is_none() {
                             root.sidebar_before_compact = Some(root.settings.sidebar_collapsed);
@@ -557,270 +768,211 @@ impl Render for AppRoot {
                             root.settings.sidebar_collapsed = previous;
                         }
                     }
-                    if inspector_changed {
-                        root.dock.update(cx, |area, cx| {
-                            let open = area.is_dock_open(DockPlacement::Right);
-                            let desired = if compact_inspector {
-                                if root.inspector_before_compact.is_none() {
-                                    root.inspector_before_compact = Some(open);
-                                    Some(false)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                root.inspector_before_compact.take()
-                            };
-                            if desired.is_some_and(|desired| desired != open) {
-                                area.toggle_dock(DockPlacement::Right, window, cx);
-                            }
-                        });
-                    }
                     cx.notify();
                 });
             });
         }
-        h_flex()
+        div()
             .size_full()
-            .items_stretch()
-            .bg(cx.theme().background)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let modifiers = event.keystroke.modifiers;
+                if this.current_page == Page::Browser
+                    && event.keystroke.key.eq_ignore_ascii_case("f5")
+                    && !modifiers.platform
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.shift
+                {
+                    let page = this.browser_page.read(cx).inspector();
+                    page.update(cx, |page, cx| page.refresh(cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .flex()
+            .flex_col()
             .child(
-                div().relative().h_full().flex_shrink_0().child(
-                    Sidebar::new("sidebar")
-                        .side(Side::Left)
-                        .bg(cx.theme().background)
-                        .collapsible(true)
-                        .collapsed(self.settings.sidebar_collapsed)
-                        .header(
-                            SidebarHeader::new()
-                                .p_0()
-                                .h(px(32.))
-                                .mt(if self.settings.sidebar_collapsed {
-                                    px(-8.)
-                                } else {
-                                    px(-12.)
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .w_full()
-                                        .when(self.settings.sidebar_collapsed, |el| {
-                                            el.justify_center()
-                                        })
-                                        .child(
-                                            img("app-icon.png")
-                                                .w(px(24.))
-                                                .h(px(24.))
-                                                .flex_shrink_0()
-                                                .object_fit(ObjectFit::Contain),
-                                        )
-                                        .when(!self.settings.sidebar_collapsed, |el| {
-                                            el.child(div().text_lg().child("Magnet"))
-                                        }),
-                                ),
-                        )
-                        .gap_2()
+                TitleBar::new().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
+                        .pr_2()
                         .child(
-                            SidebarGroup::new("Library").children([
-                                SidebarMenuItem::new("Browser")
-                                    .icon(Icon::default().path("icons/folders.svg"))
-                                    .active(self.current_page == Page::Browser)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_page(Page::Browser, window, cx);
-                                    })),
-                                SidebarMenuItem::new("Graph")
-                                    .icon(Icon::default().path("icons/network.svg"))
-                                    .active(self.current_page == Page::Graph)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.set_page(Page::Graph, window, cx);
-                                    })),
-                            ]),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    img("app-icon.png")
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .flex_shrink_0()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .child(div().text_base().child("Magnet")),
                         )
                         .child(
-                            SidebarGroup::new("Manage").children([SidebarMenuItem::new(
-                                "Tag manager",
-                            )
-                            .icon(Icon::default().path("icons/tags.svg"))
-                            .active(self.current_page == Page::Tags)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_page(Page::Tags, window, cx);
-                            }))]),
-                        )
-                        .footer(
-                            SidebarFooter::new()
-                                .when(self.settings.sidebar_collapsed, |footer| {
-                                    footer.p_0().justify_center()
-                                })
-                                .child(
-                                    Button::new("sidebar-settings")
-                                        .ghost()
-                                        .when(self.current_page == Page::Settings, |button| {
-                                            button.secondary()
-                                        })
-                                        .icon(Icon::default().path("icons/settings.svg"))
-                                        .when(!self.settings.sidebar_collapsed, |button| {
-                                            button.label("Settings")
-                                        })
-                                        .accessibility_label("Settings")
-                                        .tooltip("Settings")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_page(Page::Settings, window, cx)
-                                        })),
-                                ),
+                            Button::new("titlebar-settings")
+                                .ghost()
+                                .icon(Icon::default().path("icons/settings.svg"))
+                                .accessibility_label("Settings")
+                                .tooltip("Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings(window, cx)
+                                })),
                         ),
                 ),
             )
             .child(
-                div()
+                h_flex()
                     .flex_1()
-                    .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
+                    .size_full()
+                    .items_stretch()
+                    .bg(cx.theme().background)
                     .child(
-                        div()
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .px_1()
-                            .bg(cx.theme().tokens.tab_bar)
-                            .child(
-                                Button::new("sidebar-toggle")
-                                    .debug_selector(|| "workspace-sidebar-toggle".to_string())
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(if self.settings.sidebar_collapsed {
-                                        gpui_kit::component::IconName::PanelLeftOpen
-                                    } else {
-                                        gpui_kit::component::IconName::PanelLeft
-                                    })
-                                    .accessibility_label("Toggle navigation")
-                                    .tooltip(if self.settings.sidebar_collapsed {
-                                        "Expand sidebar"
-                                    } else {
-                                        "Collapse sidebar"
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
-                            if let Some(error) = &self.startup_error {
-                                div()
-                                    .p_4()
-                                    .child(Alert::error(
-                                        "startup-error",
-                                        format!("Core initialization failed: {error}"),
-                                    ))
-                                    .into_any_element()
-                            } else if self
-                                .core
-                                .as_ref()
-                                .is_some_and(|c| c.get_root_directory().ok().flatten().is_none())
-                            {
-                                div()
-                                    .size_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_5()
-                                    .child("Set up your first library to continue.")
-                                    .child(control!(
-                                        "setup-library",
-                                        "Open library wizard",
-                                        cx.listener(|this, _, window, cx| this.open_wizard(
-                                            WizardMode::Initial,
-                                            window,
-                                            cx
-                                        ))
-                                    ))
-                                    .into_any_element()
-                            } else {
-                                self.dock.clone().into_any_element()
-                            },
+                        div().relative().h_full().flex_shrink_0().child(
+                            Sidebar::new("sidebar")
+                                .side(Side::Left)
+                                .bg(cx.theme().background)
+                                .collapsible(true)
+                                .collapsed(self.settings.sidebar_collapsed)
+                                .gap_2()
+                                .child(
+                                    SidebarGroup::new("Library").children([
+                                        SidebarMenuItem::new("Browser")
+                                            .my(px(3.))
+                                            .icon(Icon::default().path("icons/folders.svg"))
+                                            .active(self.current_page == Page::Browser)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_page(Page::Browser, window, cx);
+                                            })),
+                                        SidebarMenuItem::new("Graph")
+                                            .my(px(3.))
+                                            .icon(Icon::default().path("icons/network.svg"))
+                                            .active(self.current_page == Page::Graph)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.set_page(Page::Graph, window, cx);
+                                            })),
+                                    ]),
+                                )
+                                .child(
+                                    SidebarGroup::new("Manage").children([SidebarMenuItem::new(
+                                        "Tag manager",
+                                    )
+                                    .my(px(3.))
+                                    .icon(Icon::default().path("icons/tags.svg"))
+                                    .active(self.current_page == Page::Tags)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_page(Page::Tags, window, cx);
+                                    }))]),
+                                ),
                         ),
                     )
-                    .child({
-                        let (count, state) = self.browser_page.read(cx).status_summary(cx);
-                        let browser = self.current_page == Page::Browser;
-                        StatusBar::new()
-                            .left(if browser {
-                                count
-                            } else if self.current_page == Page::Graph {
-                                self.graph_page.read(cx).status_counts()
-                            } else {
-                                "Magnet".into()
-                            })
-                            .child(if browser {
-                                state
-                            } else if self.current_page == Page::Graph {
-                                self.graph_page.read(cx).status_details()
-                            } else {
-                                format!("{:?}", self.current_page)
-                            })
-                            .right(if browser {
-                                let page = self.browser_page.read(cx).inspector();
-                                let (can_scan, scanning) = page.read(cx).scan_controls();
-                                let refresh = page.clone();
-                                let scan = page.clone();
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("toggle-inspector")
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Information")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.dock.update(cx, |area, cx| {
-                                                    area.toggle_dock(
-                                                        DockPlacement::Right,
-                                                        window,
-                                                        cx,
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(div().flex_1().min_h_0().min_w_0().overflow_hidden().child(
+                                if let Some(error) = &self.startup_error {
+                                    div()
+                                        .p_4()
+                                        .child(Alert::error(
+                                            "startup-error",
+                                            format!("Core initialization failed: {error}"),
+                                        ))
+                                        .into_any_element()
+                                } else if self.core.as_ref().is_some_and(|c| {
+                                    c.get_root_directory().ok().flatten().is_none()
+                                }) {
+                                    div()
+                                        .size_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .p_5()
+                                        .child("Set up your first library to continue.")
+                                        .child(control!(
+                                            "setup-library",
+                                            "Open library wizard",
+                                            cx.listener(|this, _, window, cx| this.open_wizard(
+                                                WizardMode::Initial,
+                                                window,
+                                                cx
+                                            ))
+                                        ))
+                                        .into_any_element()
+                                } else {
+                                    self.dock.clone().into_any_element()
+                                },
+                            ))
+                            .child({
+                                let (count, state) = self.browser_page.read(cx).status_summary(cx);
+                                let browser = self.current_page == Page::Browser;
+                                StatusBar::new()
+                                    .left(if browser {
+                                        count
+                                    } else if self.current_page == Page::Graph {
+                                        self.graph_page.read(cx).status_counts()
+                                    } else {
+                                        "Magnet".into()
+                                    })
+                                    .child(if browser {
+                                        state
+                                    } else if self.current_page == Page::Graph {
+                                        self.graph_page.read(cx).status_details()
+                                    } else {
+                                        format!("{:?}", self.current_page)
+                                    })
+                                    .right(if browser {
+                                        let page = self.browser_page.read(cx).inspector();
+                                        let (can_scan, scanning) = page.read(cx).scan_controls();
+                                        let (active, failed, blink, scan_error) = page.read(cx).scan_indicator();
+                                        let scan_color = if failed { cx.theme().danger } else { cx.theme().foreground };
+                                        let refresh = page.clone();
+                                        let scan = page.clone();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("status-refresh")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(
+                                                        Icon::default()
+                                                            .path("icons/refresh-cw.svg"),
                                                     )
-                                                });
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("status-refresh")
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Icon::default().path("icons/refresh-cw.svg"))
-                                            .accessibility_label("Refresh")
-                                            .tooltip("Refresh")
-                                            .on_click(move |_, _, cx| {
-                                                refresh.update(cx, |page, cx| page.refresh(cx))
-                                            }),
-                                    )
-                                    .when(can_scan, |el| {
-                                        el.child(
+                                                    .accessibility_label("Refresh")
+                                                    .tooltip("Refresh")
+                                                    .on_click(move |_, _, cx| {
+                                                        refresh
+                                                            .update(cx, |page, cx| page.refresh(cx))
+                                                    }),
+                                            )
+                                            .when(can_scan, |el| {
+                                                el.child(
                                             Button::new("status-scan")
                                                 .ghost()
                                                 .xsmall()
-                                                .when(scanning, |b| {
-                                                    b.icon(gpui_kit::component::IconName::Close)
-                                                })
-                                                .when(!scanning, |b| {
-                                                    b.icon(Icon::default().path("icons/scan.svg"))
-                                                })
+                                                .icon(Icon::default().path("icons/scan.svg")
+                                                    .text_color(scan_color)
+                                                    .opacity(if active && !blink { 0.25 } else { 1. }))
                                                 .accessibility_label(if scanning {
                                                     "Cancel scan"
                                                 } else {
                                                     "Scan library"
                                                 })
-                                                .tooltip(if scanning {
-                                                    "Cancel scan"
+                                                .tooltip(scan_error.unwrap_or_else(|| if scanning {
+                                                    "Cancel scan".into()
                                                 } else {
-                                                    "Scan library"
-                                                })
+                                                    "Scan library".into()
+                                                }))
                                                 .on_click(cx.listener(move |root, _, _, cx| {
                                                     scan.update(cx, |page, cx| {
                                                         if scanning {
@@ -832,12 +984,13 @@ impl Render for AppRoot {
                                                     root.update_scan_icon();
                                                 })),
                                         )
+                                            })
+                                            .into_any_element()
+                                    } else {
+                                        div().into_any_element()
                                     })
-                                    .into_any_element()
-                            } else {
-                                div().into_any_element()
-                            })
-                    }),
+                            }),
+                    ),
             )
     }
 }
@@ -853,6 +1006,46 @@ mod ui_tests {
     };
     use magnet_core::{MagnetCore, paths::CorePaths};
     use std::sync::Arc;
+
+    #[gpui_kit::test]
+    fn dock_layout_can_be_restored_in_another_browser_tab(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("files");
+        std::fs::create_dir_all(&folder).unwrap();
+        let core = Arc::new(
+            MagnetCore::open_with_paths(CorePaths::from_data_dir(temp.path().join("data")))
+                .unwrap(),
+        );
+        core.configure_initial_library("Workspace", folder.to_str().unwrap())
+            .unwrap();
+        cx.update(gpui_kit::init);
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| AppRoot::with_core(Some(core.clone()), None, window, cx));
+            Root::new(app, window, cx)
+        });
+        cx.run_until_parked();
+        let app = cx.update(|_, cx| root.read(cx).view().clone().downcast::<AppRoot>().unwrap());
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_new_browser_tab(window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let app = app.read(cx);
+            let first = app.browser_panels[&0].clone();
+            let second = app.browser_panels[&1].clone();
+            let mut state = first
+                .read(cx)
+                .inspector_state(cx)
+                .expect("first tab has a dock");
+            state.visible = false;
+            assert!(second.update(cx, |panel, cx| {
+                panel.apply_inspector_state(state, window, cx)
+            }));
+            assert!(!second.read(cx).inspector_visible());
+            assert!(first.read(cx).inspector_visible());
+        });
+        cx.run_until_parked();
+    }
 
     #[gpui_kit::test]
     fn workspace_restores_tabs_and_layout(cx: &mut TestAppContext) {
@@ -998,38 +1191,52 @@ mod ui_tests {
             assert_eq!(app.read(cx).browser_page.read(cx).active_id(), 0);
         });
         cx.update(|window, cx| {
-            assert!(app.read(cx).dock.read(cx).has_dock(DockPlacement::Right));
-            let was_open = app
-                .read(cx)
-                .dock
-                .read(cx)
-                .is_dock_open(DockPlacement::Right);
+            assert!(!app.read(cx).dock.read(cx).has_dock(DockPlacement::Right));
+            let first = app.read(cx).browser_panels[&0].clone();
+            let second = app.read(cx).browser_panels[&1].clone();
+            let first_visible = first.read(cx).inspector_visible();
+            assert_ne!(first_visible, second.read(cx).inspector_visible());
             app.update(cx, |app, cx| app.set_page(Page::Graph, window, cx));
             assert_eq!(app.read(cx).current_page, Page::Graph);
+            let graph = app.read(cx).panels[1].clone();
+            let graph_visible = graph.read(cx).inspector_visible();
+            app.update(cx, |app, cx| app.toggle_current_inspector(cx));
+            assert_ne!(graph_visible, graph.read(cx).inspector_visible());
             app.update(cx, |app, cx| app.set_page(Page::Browser, window, cx));
-            assert_eq!(
-                app.read(cx)
-                    .dock
-                    .read(cx)
-                    .is_dock_open(DockPlacement::Right),
-                was_open
-            );
+            assert_eq!(first.read(cx).inspector_visible(), first_visible);
         });
         cx.run_until_parked();
         let collapsed = cx.update(|_, cx| app.read(cx).settings.sidebar_collapsed);
         let toggle = cx
-            .debug_bounds("workspace-sidebar-toggle")
+            .debug_bounds("dock-tab-bar-menu-button")
             .unwrap()
             .center();
         cx.simulate_click(toggle, Modifiers::none());
         cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
         cx.update(|_, cx| assert_ne!(app.read(cx).settings.sidebar_collapsed, collapsed));
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.click("sidebar-settings", cx);
-            assert_eq!(app.read(cx).current_page, Page::Settings);
+            window.click("titlebar-settings", cx);
+            assert_eq!(app.read(cx).current_page, Page::Browser);
+            let root = app.read(cx);
+            assert!(
+                root.dock
+                    .read(cx)
+                    .panel(PanelId::from(root.panels[3].entity_id()))
+                    .is_none()
+            );
         });
         cx.run_until_parked();
+        let settings_window = cx.update(|_, cx| {
+            app.read(cx)
+                .settings_window
+                .expect("settings window opened")
+        });
+        cx.update(|window, cx| window.click("titlebar-settings", cx));
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(app.read(cx).settings_window, Some(settings_window)));
         cx.update(|window, cx| {
             let root = app.read(cx);
             let dock = root.dock.clone();
@@ -1055,22 +1262,26 @@ mod ui_tests {
             dock.update(cx, |dock, cx| dock.select_panel(tags, window, cx));
         });
         cx.run_until_parked();
-        cx.update(|window, cx| {
+        cx.update(|_, cx| {
             assert_eq!(app.read(cx).current_page, Page::Tags);
             let dock = app.read(cx).dock.clone();
             let settings = app.read(cx).panels[3].clone();
-            dock.update(cx, |dock, cx| dock.remove_panel(settings, window, cx));
+            assert!(
+                dock.read(cx)
+                    .panel(PanelId::from(settings.entity_id()))
+                    .is_none()
+            );
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.set_page(Page::Settings, window, cx));
             let root = app.read(cx);
-            assert_eq!(root.current_page, Page::Settings);
+            assert_eq!(root.current_page, Page::Tags);
             assert!(
                 root.dock
                     .read(cx)
                     .panel(PanelId::from(root.panels[3].entity_id()))
-                    .is_some()
+                    .is_none()
             );
         });
     }

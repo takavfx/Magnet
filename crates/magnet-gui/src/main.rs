@@ -1,10 +1,15 @@
 mod app;
+mod appearance;
 mod assets;
 mod dock_icon;
+mod filter_split;
+mod layout_presets;
 mod menu;
 mod pages;
+mod tab_inspector;
 mod wizard;
 mod workspace;
+mod workspace_dock;
 mod workspace_state;
 
 fn main() {
