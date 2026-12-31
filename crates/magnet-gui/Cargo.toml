@@ -1,0 +1,26 @@
+[package]
+name = "magnet-gui"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "magnet"
+path = "src/main.rs"
+
+[dependencies]
+magnet-core.workspace = true
+gpui-kit.workspace = true
+force_graph = "0.4"
+rust-embed.workspace = true
+time = "0.3"
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+tempfile = "3"

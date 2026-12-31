@@ -1,0 +1,443 @@
+use super::browser::BrowserPage;
+use gpui_kit::component::{
+    ActiveTheme, Disableable, WindowExt,
+    alert::Alert,
+    button::{Button, ButtonVariants},
+    checkbox::Checkbox,
+    input::{Input, InputEvent, InputState},
+    list::ListItem,
+    tree::{TreeItem, TreeState, tree},
+};
+use gpui_kit::gpui::*;
+use gpui_kit::prelude::FluentBuilder;
+use magnet_core::models::tag::{Tag, TagTreeNode};
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct TagPicker {
+    target: WeakEntity<BrowserPage>,
+    paths: Vec<String>,
+    tags: Vec<Tag>,
+    nodes: Vec<TagTreeNode>,
+    tree: Entity<TreeState>,
+    items: HashMap<i64, TreeItem>,
+    selected: Vec<String>,
+    new_tags: Vec<String>,
+    input: Entity<InputState>,
+    _subscription: Subscription,
+    error: Option<String>,
+}
+
+impl TagPicker {
+    pub(super) fn new(
+        target: WeakEntity<BrowserPage>,
+        paths: Vec<String>,
+        nodes: Vec<TagTreeNode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Search or create a tag"));
+        let subscription = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if !this.input.read(cx).value().trim().is_empty() {
+                    for item in this.items.values() {
+                        item.clone().expanded(true);
+                    }
+                }
+                this.rebuild_tree(cx);
+                cx.notify();
+            }
+        });
+        let mut picker = Self {
+            target,
+            paths,
+            tags: nodes.iter().map(|n| n.tag.clone()).collect(),
+            nodes,
+            tree: cx.new(|cx| TreeState::new(cx)),
+            items: HashMap::new(),
+            selected: vec![],
+            new_tags: vec![],
+            input,
+            _subscription: subscription,
+            error: None,
+        };
+        picker.rebuild_tree(cx);
+        picker
+    }
+
+    fn rebuild_tree(&mut self, cx: &mut Context<Self>) {
+        let query = self.input.read(cx).value().trim().to_lowercase();
+        let mut included = HashSet::new();
+        if !query.is_empty() {
+            let parents: HashMap<_, _> = self
+                .nodes
+                .iter()
+                .map(|n| (n.tag.id, n.parent_tag_id))
+                .collect();
+            for node in &self.nodes {
+                if node.tag.name.to_lowercase().contains(&query) {
+                    let mut current = Some(node.tag.id);
+                    while let Some(id) = current {
+                        if !included.insert(id) {
+                            break;
+                        }
+                        current = parents.get(&id).copied().flatten();
+                    }
+                }
+            }
+        }
+        let nodes: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|n| query.is_empty() || included.contains(&n.tag.id))
+            .cloned()
+            .collect();
+        let mut items = HashMap::new();
+        let mut index = 0;
+        let mut roots = super::tags::build_items(&nodes, &mut index, 0, &self.items, &mut items);
+        for (index, name) in self.new_tags.iter().enumerate() {
+            if name.to_lowercase().contains(&query) {
+                roots.push(TreeItem::new(format!("new:{index}"), name.clone()));
+            }
+        }
+        self.tree.update(cx, |tree, cx| tree.set_items(roots, cx));
+        self.items = items;
+    }
+
+    fn toggle_branch(&mut self, id: i64, cx: &mut Context<Self>) {
+        if let Some(item) = self.items.get(&id)
+            && item.is_folder()
+        {
+            item.clone().expanded(!item.is_expanded());
+            self.rebuild_tree(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle(&mut self, name: String, checked: bool, cx: &mut Context<Self>) {
+        if checked {
+            if !self.selected.contains(&name) {
+                self.selected.push(name);
+            }
+        } else {
+            self.selected.retain(|n| n != &name);
+        }
+        cx.notify();
+    }
+
+    fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .input
+            .read(cx)
+            .value()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if name.is_empty() {
+            return;
+        }
+        if let Some(tag) = self
+            .tags
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case(&name))
+        {
+            self.toggle(tag.name.clone(), true, cx);
+        } else if !self.new_tags.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+            self.new_tags.push(name.clone());
+            self.toggle(name, true, cx);
+        }
+        self.input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.rebuild_tree(cx);
+        cx.notify();
+    }
+
+    fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.is_empty() {
+            return;
+        }
+        let result = self.target.update(cx, |page, cx| {
+            page.apply_tags(&self.paths, &self.selected, cx)
+        });
+        match result {
+            Ok(Ok(())) => window.close_dialog(cx),
+            Ok(Err(error)) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl Render for TagPicker {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.input.read(cx).value().trim().to_owned();
+        let exists = self
+            .tags
+            .iter()
+            .any(|t| t.name.eq_ignore_ascii_case(&query))
+            || self.new_tags.iter().any(|t| t.eq_ignore_ascii_case(&query));
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "Apply tags to {} selected file(s).",
+                        self.paths.len()
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(
+                        Button::new("create-tag-in-picker")
+                            .label("Create")
+                            .disabled(query.is_empty() || exists)
+                            .on_click(cx.listener(|this, _, window, cx| this.stage(window, cx))),
+                    ),
+            )
+            .child({
+                let target = cx.entity().downgrade();
+                let tags: HashMap<_, _> = self.tags.iter().map(|t| (t.id, t.clone())).collect();
+                let selected = self.selected.clone();
+                let count = (0..self.nodes.len() + self.new_tags.len())
+                    .take_while(|ix| self.tree.read(cx).entry(*ix).is_some())
+                    .count();
+                div()
+                    .id("available-tags")
+                    .w_full()
+                    .h(px((count as f32 * 32.).clamp(32., 260.)))
+                    .child(
+                        tree(&self.tree, move |ix, entry, _, _, _| {
+                            let key = entry.item().id.to_string();
+                            let existing = key.parse::<i64>().ok().and_then(|id| tags.get(&id));
+                            let new_index = key
+                                .strip_prefix("new:")
+                                .and_then(|s| s.parse::<usize>().ok());
+                            let name = entry.item().label.to_string();
+                            let checked = selected.contains(&name);
+                            let click = target.clone();
+                            let check = target.clone();
+                            let toggle = target.clone();
+                            let id = existing.map(|tag| tag.id);
+                            let color = existing.and_then(|tag| tag.color.as_deref());
+                            let click_name = name.clone();
+                            let check_name = name.clone();
+                            ListItem::new(ix)
+                                .justify_start()
+                                .pl(px(8. + 16. * entry.depth() as f32))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let _ = click.update(cx, |picker, cx| {
+                                        picker.toggle(click_name.clone(), !checked, cx)
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("pick-toggle", ix))
+                                                .w(px(16.))
+                                                .flex_shrink_0()
+                                                .when(entry.is_folder(), |el| {
+                                                    el.cursor_pointer().on_click(move |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if let Some(id) = id {
+                                                            let _ =
+                                                                toggle.update(cx, |picker, cx| {
+                                                                    picker.toggle_branch(id, cx)
+                                                                });
+                                                        }
+                                                    })
+                                                })
+                                                .child(if entry.is_folder() {
+                                                    if entry.is_expanded() { "▾" } else { "▸" }
+                                                } else {
+                                                    " "
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("pick-check", ix))
+                                                .on_click(|_, _, cx| cx.stop_propagation())
+                                                .child({
+                                                    let checkbox = if let Some(id) = id {
+                                                        Checkbox::new(("pick-tag", id as u64))
+                                                    } else {
+                                                        Checkbox::new((
+                                                            "new-tag",
+                                                            new_index.unwrap_or(0),
+                                                        ))
+                                                    };
+                                                    checkbox
+                                                        .checked(checked)
+                                                        .accessibility_label(name.clone())
+                                                        .on_change(move |checked: &bool, _, cx| {
+                                                            let _ =
+                                                                check.update(cx, |picker, cx| {
+                                                                    picker.toggle(
+                                                                        check_name.clone(),
+                                                                        *checked,
+                                                                        cx,
+                                                                    )
+                                                                });
+                                                        })
+                                                }),
+                                        )
+                                        .child(super::tag_chip(&name, color)),
+                                )
+                        })
+                        .size_full(),
+                    )
+            })
+            .when_some(self.error.clone(), |el, error| {
+                el.child(Alert::error("tag-picker-error", error))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(format!("{} selected", self.selected.len()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cancel-tag-picker")
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("apply-tag-picker")
+                                    .primary()
+                                    .label("Add tags")
+                                    .disabled(self.selected.is_empty())
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| this.apply(window, cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::{BrowserPage, TagPicker};
+    use gpui_kit::component::WindowExt;
+    use gpui_kit::gpui::{Context, Entity, IntoElement, ParentElement, Render, Window, div};
+    use gpui_kit::{AppContext, TestAppContext, component::Root, test::TestWindowExt};
+    use magnet_core::{MagnetCore, paths::CorePaths};
+    use std::{fs, sync::Arc};
+
+    struct Harness {
+        picker: Entity<TagPicker>,
+        _browser: Entity<BrowserPage>,
+    }
+
+    impl Render for Harness {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().child("Tag picker test")
+        }
+    }
+
+    #[gpui_kit::test]
+    fn select_and_create_tags_together(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("files");
+        fs::create_dir_all(&folder).unwrap();
+        let paths: Vec<_> = ["a.txt", "b.txt"]
+            .iter()
+            .map(|name| {
+                let path = folder.join(name);
+                fs::write(&path, "test").unwrap();
+                path.canonicalize().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        let core = Arc::new(
+            MagnetCore::open_with_paths(CorePaths::from_data_dir(temp.path().join("data")))
+                .unwrap(),
+        );
+        core.configure_initial_library("Tags", folder.to_str().unwrap())
+            .unwrap();
+        let parent = core.create_tag("Parent", None, None).unwrap();
+        let existing = core
+            .create_tag_with_parent("Existing", None, None, Some(parent.id))
+            .unwrap();
+        cx.update(gpui_kit::init);
+        let (root, cx) = cx.add_window_view(|window, cx| {
+            let browser = cx.new(|cx| BrowserPage::new(Some(core.clone()), window, cx));
+            let picker = cx.new(|cx| {
+                TagPicker::new(
+                    browser.downgrade(),
+                    paths.clone(),
+                    core.build_tag_tree().unwrap(),
+                    window,
+                    cx,
+                )
+            });
+            let harness = cx.new(|_| Harness {
+                picker,
+                _browser: browser,
+            });
+            Root::new(harness, window, cx)
+        });
+        let picker = cx.update(|_, cx| {
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<Harness>()
+                .unwrap()
+                .read(cx)
+                .picker
+                .clone()
+        });
+        cx.update(|window, cx| {
+            let view = picker.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog.title("Add tags").child(view.clone())
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.try_find(("pick-tag", parent.id as u64)).is_some());
+            window.click(("pick-tag", existing.id as u64), cx);
+            let input = picker.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("Existing", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(window.try_find(("pick-tag", parent.id as u64)).is_some());
+            assert!(window.try_find(("pick-tag", existing.id as u64)).is_some());
+            let input = picker.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("New tag", window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("create-tag-in-picker", cx);
+            assert_eq!(picker.read(cx).selected.len(), 2);
+            window.click("apply-tag-picker", cx);
+        });
+        cx.run_until_parked();
+        for path in paths {
+            let tags = core.list_tags_for_file(&path).unwrap();
+            assert_eq!(tags.len(), 2);
+            assert!(tags.iter().any(|tag| tag.name == "New tag"));
+        }
+    }
+}

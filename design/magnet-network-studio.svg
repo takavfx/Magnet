@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="surface" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#202d40"/>
+      <stop offset=".55" stop-color="#121d2d"/>
+      <stop offset="1" stop-color="#0b1220"/>
+    </linearGradient>
+    <radialGradient id="halo" cx=".32" cy=".23" r=".8">
+      <stop stop-color="#527a91" stop-opacity=".28"/>
+      <stop offset="1" stop-color="#26384e" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="flow" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#b7ffe6"/>
+      <stop offset=".48" stop-color="#57dec2"/>
+      <stop offset="1" stop-color="#649bff"/>
+    </linearGradient>
+    <linearGradient id="secondary" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#7df0d4"/>
+      <stop offset="1" stop-color="#698df5"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#d1eeff" stop-opacity=".24"/>
+      <stop offset="1" stop-color="#b6d8ff" stop-opacity=".04"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#surface)"/>
+  <rect width="512" height="512" rx="112" fill="url(#halo)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="url(#rim)" stroke-width="4"/>
+  <!-- A sweeping open orbit hints at a magnetic field. -->
+  <path d="M153 139C106 173 100 248 130 304c31 58 101 88 164 65 45-16 77-52 88-97"
+        fill="none" stroke="url(#flow)" stroke-width="19" stroke-linecap="round"/>
+  <path d="M153 139c41-31 94-35 141-12 36 18 63 47 77 82"
+        fill="none" stroke="url(#secondary)" stroke-width="10" stroke-linecap="round" opacity=".72"/>
+  <!-- Two branches turn the orbit into a connected graph. -->
+  <path d="M153 139c28 28 54 60 84 101 38 18 87 29 145 32M237 240c-17 39-32 78-40 115"
+        fill="none" stroke="url(#secondary)" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <g stroke="#152536" stroke-width="5">
+    <circle cx="153" cy="139" r="18" fill="#b2ffe3"/>
+    <circle cx="382" cy="272" r="18" fill="#81b2ff"/>
+    <circle cx="197" cy="355" r="13" fill="#69d9cb"/>
+    <circle cx="237" cy="240" r="25" fill="#83f4d4"/>
+  </g>
+  <circle cx="231" cy="234" r="7" fill="#d8fff1" opacity=".8"/>
+</svg>

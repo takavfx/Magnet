@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#26384f"/><stop offset="1" stop-color="#101725"/>
+    </linearGradient>
+    <linearGradient id="body" x2=".85" y2="1">
+      <stop stop-color="#a0ffe0"/><stop offset="1" stop-color="#28b8ab"/>
+    </linearGradient>
+    <linearGradient id="node" x2="1" y2="1">
+      <stop stop-color="#e0f4ff"/><stop offset="1" stop-color="#69b5ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#b9d9ff" stroke-opacity=".16" stroke-width="4"/>
+  <!-- The two poles and the curved body form a single recognizable silhouette. -->
+  <path d="M112 124h68v150a76 76 0 0 0 152 0V124h68v150a144 144 0 0 1-288 0z" fill="url(#body)"/>
+  <path d="M112 124h68v49h-68zm220 0h68v49h-68z" fill="#d7fff1"/>
+  <path d="M112 181h68m152 0h68" stroke="#19494a" stroke-width="7"/>
+  <!-- Links sit in the open center, with a shared node at each pole. -->
+  <path d="m148 202 108 83 108-83M256 285v64" fill="none" stroke="#79bfff" stroke-width="11" stroke-linecap="round" stroke-linejoin="round"/>
+  <g fill="url(#node)" stroke="#1b3549" stroke-width="5">
+    <circle cx="148" cy="202" r="17"/>
+    <circle cx="364" cy="202" r="17"/>
+    <circle cx="256" cy="285" r="22"/>
+    <circle cx="256" cy="349" r="15"/>
+  </g>
+</svg>

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Magnet — Fold Mark</title>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#14212b"/>
+  <!-- One continuous mark: the two file edges meet at a shared fold. -->
+  <path d="M104 365V151h54l98 105 98-105h25l29 29v185h-57V232l-95 101-95-101v133z" fill="#a2f0d4"/>
+  <path d="m379 151 29 29h-29z" fill="#4dbb9e"/>
+  <path d="m161 232 95 101v-77l-98-105h-1v77z" fill="#76d8b8"/>
+</svg>

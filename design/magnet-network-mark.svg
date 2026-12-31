@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Magnet — Network Mark</title>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="#14212b"/>
+  <!-- The upper edges close the graph; the magnet forms its lower edge. -->
+  <path d="M155 211 256 106 357 211" fill="none" stroke="#77b9aa"
+        stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M130 211h51v84a75 75 0 0 0 150 0v-84h51v84a126 126 0 0 1-252 0z"
+        fill="#55c7ac"/>
+  <!-- Pole faces are also the graph's two lower nodes. -->
+  <path d="M130 238v-27a25.5 25.5 0 0 1 51 0v27zM331 238v-27a25.5 25.5 0 0 1 51 0v27z"
+        fill="#b1f1da"/>
+  <g fill="#14212b">
+    <circle cx="155.5" cy="211" r="9"/>
+    <circle cx="356.5" cy="211" r="9"/>
+  </g>
+  <circle cx="256" cy="106" r="22" fill="#b1f1da"/>
+  <circle cx="256" cy="106" r="8" fill="#14212b"/>
+</svg>

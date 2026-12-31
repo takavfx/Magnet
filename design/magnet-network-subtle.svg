@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x2="1" y2="1">
+      <stop stop-color="#26384f"/><stop offset="1" stop-color="#101725"/>
+    </linearGradient>
+    <linearGradient id="link" x2="1" y2="1">
+      <stop stop-color="#8df6d5"/><stop offset="1" stop-color="#43a8ea"/>
+    </linearGradient>
+    <linearGradient id="dot" x2="1" y2="1">
+      <stop stop-color="#e2f7ff"/><stop offset="1" stop-color="#69b5ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+  <rect x="2" y="2" width="508" height="508" rx="110" fill="none" stroke="#b9d9ff" stroke-opacity=".16" stroke-width="4"/>
+  <g fill="none" stroke="url(#link)" stroke-linecap="round" stroke-linejoin="round">
+    <!-- An open arc quietly suggests the shape of a magnet. -->
+    <path d="M132 151v104a124 124 0 0 0 248 0V151" stroke-width="20"/>
+    <path d="m132 151 124 104 124-104M256 255v124" stroke-width="14"/>
+  </g>
+  <g stroke="#18283b" stroke-width="6">
+    <circle cx="132" cy="151" r="25" fill="url(#dot)"/>
+    <circle cx="380" cy="151" r="25" fill="url(#dot)"/>
+    <circle cx="256" cy="379" r="22" fill="url(#dot)"/>
+    <circle cx="256" cy="255" r="34" fill="#83efd1"/>
+  </g>
+</svg>

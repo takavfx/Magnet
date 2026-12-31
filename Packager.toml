@@ -1,0 +1,12 @@
+name = "magnet"
+product-name = "Magnet"
+identifier = "com.takavfx.magnet"
+version = "0.1.0"
+out-dir = "./dist"
+binaries-dir = "target/release"
+before-packaging-command = "cargo build --release"
+icons = ["assets/app-icon.png", "assets/app-icon.icns", "assets/app-icon.ico"]
+
+[[binaries]]
+path = "magnet"
+main = true
