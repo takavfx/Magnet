@@ -10,18 +10,22 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
-use magnet_core::models::tag::{Tag, TagTreeNode};
+use magnet_core::{
+    MagnetCore,
+    models::tag::{Tag, TagTreeNode},
+};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 pub(super) struct TagPicker {
     target: WeakEntity<BrowserPage>,
+    core: Option<Arc<MagnetCore>>,
     paths: Vec<String>,
     tags: Vec<Tag>,
     nodes: Vec<TagTreeNode>,
     tree: Entity<TreeState>,
     items: HashMap<i64, TreeItem>,
     selected: Vec<String>,
-    new_tags: Vec<String>,
     input: Entity<InputState>,
     _subscription: Subscription,
     error: Option<String>,
@@ -30,6 +34,7 @@ pub(super) struct TagPicker {
 impl TagPicker {
     pub(super) fn new(
         target: WeakEntity<BrowserPage>,
+        core: Option<Arc<MagnetCore>>,
         paths: Vec<String>,
         nodes: Vec<TagTreeNode>,
         window: &mut Window,
@@ -49,13 +54,13 @@ impl TagPicker {
         });
         let mut picker = Self {
             target,
+            core,
             paths,
             tags: nodes.iter().map(|n| n.tag.clone()).collect(),
             nodes,
             tree: cx.new(|cx| TreeState::new(cx)),
             items: HashMap::new(),
             selected: vec![],
-            new_tags: vec![],
             input,
             _subscription: subscription,
             error: None,
@@ -93,12 +98,7 @@ impl TagPicker {
             .collect();
         let mut items = HashMap::new();
         let mut index = 0;
-        let mut roots = super::tags::build_items(&nodes, &mut index, 0, &self.items, &mut items);
-        for (index, name) in self.new_tags.iter().enumerate() {
-            if name.to_lowercase().contains(&query) {
-                roots.push(TreeItem::new(format!("new:{index}"), name.clone()));
-            }
-        }
+        let roots = super::tags::build_items(&nodes, &mut index, 0, &self.items, &mut items);
         self.tree.update(cx, |tree, cx| tree.set_items(roots, cx));
         self.items = items;
     }
@@ -124,7 +124,10 @@ impl TagPicker {
         cx.notify();
     }
 
-    fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
         let name = self
             .input
             .read(cx)
@@ -135,20 +138,30 @@ impl TagPicker {
         if name.is_empty() {
             return;
         }
-        if let Some(tag) = self
-            .tags
-            .iter()
-            .find(|t| t.name.eq_ignore_ascii_case(&name))
-        {
-            self.toggle(tag.name.clone(), true, cx);
-        } else if !self.new_tags.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-            self.new_tags.push(name.clone());
-            self.toggle(name, true, cx);
-        }
-        self.input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.rebuild_tree(cx);
-        cx.notify();
+        let target = cx.entity().downgrade();
+        let refresh_core = core.clone();
+        super::tags::CreateTag::open(
+            core,
+            self.nodes.clone(),
+            None,
+            name,
+            move |tag, window, cx| {
+                let _ = target.update(cx, |picker, cx| {
+                    if let Ok(nodes) = refresh_core.build_tag_tree() {
+                        picker.tags = nodes.iter().map(|node| node.tag.clone()).collect();
+                        picker.nodes = nodes;
+                    }
+                    picker.toggle(tag.name, true, cx);
+                    picker
+                        .input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    picker.rebuild_tree(cx);
+                    cx.notify();
+                });
+            },
+            window,
+            cx,
+        );
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,8 +191,7 @@ impl Render for TagPicker {
         let exists = self
             .tags
             .iter()
-            .any(|t| t.name.eq_ignore_ascii_case(&query))
-            || self.new_tags.iter().any(|t| t.eq_ignore_ascii_case(&query));
+            .any(|t| t.name.eq_ignore_ascii_case(&query));
         div()
             .flex()
             .flex_col()
@@ -203,27 +215,24 @@ impl Render for TagPicker {
                         Button::new("create-tag-in-picker")
                             .label("Create")
                             .disabled(query.is_empty() || exists)
-                            .on_click(cx.listener(|this, _, window, cx| this.stage(window, cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_create(window, cx)),
+                            ),
                     ),
             )
             .child({
                 let target = cx.entity().downgrade();
                 let tags: HashMap<_, _> = self.tags.iter().map(|t| (t.id, t.clone())).collect();
                 let selected = self.selected.clone();
-                let count = (0..self.nodes.len() + self.new_tags.len())
-                    .take_while(|ix| self.tree.read(cx).entry(*ix).is_some())
-                    .count();
                 div()
                     .id("available-tags")
                     .w_full()
-                    .h(px((count as f32 * 32.).clamp(32., 260.)))
+                    .h(px(260.))
+                    .flex_shrink_0()
                     .child(
                         tree(&self.tree, move |ix, entry, _, _, _| {
                             let key = entry.item().id.to_string();
                             let existing = key.parse::<i64>().ok().and_then(|id| tags.get(&id));
-                            let new_index = key
-                                .strip_prefix("new:")
-                                .and_then(|s| s.parse::<usize>().ok());
                             let name = entry.item().label.to_string();
                             let checked = selected.contains(&name);
                             let click = target.clone();
@@ -278,10 +287,9 @@ impl Render for TagPicker {
                                                     let checkbox = if let Some(id) = id {
                                                         Checkbox::new(("pick-tag", id as u64))
                                                     } else {
-                                                        Checkbox::new((
-                                                            "new-tag",
-                                                            new_index.unwrap_or(0),
-                                                        ))
+                                                        unreachable!(
+                                                            "tag tree contains only saved tags"
+                                                        )
                                                     };
                                                     checkbox
                                                         .checked(checked)
@@ -385,6 +393,7 @@ mod ui_tests {
             let picker = cx.new(|cx| {
                 TagPicker::new(
                     browser.downgrade(),
+                    Some(core.clone()),
                     paths.clone(),
                     core.build_tag_tree().unwrap(),
                     window,
@@ -430,7 +439,15 @@ mod ui_tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.click("create-tag-in-picker", cx);
+            assert_eq!(picker.read(cx).selected.len(), 1);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("create-tag", cx);
             assert_eq!(picker.read(cx).selected.len(), 2);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
             window.click("apply-tag-picker", cx);
         });
         cx.run_until_parked();

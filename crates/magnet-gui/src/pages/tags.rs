@@ -7,7 +7,7 @@ use gpui_kit::component::{
     label::Label,
     list::ListItem,
     menu::PopupMenuItem,
-    select::{Select, SelectState},
+    select::{Select, SelectEvent, SelectState},
     separator::Separator,
     toolbar::{Toolbar, ToolbarGroup},
     tree::{TreeItem, TreeState, tree},
@@ -22,6 +22,7 @@ use std::{
 
 pub struct TagsPage {
     core: Option<Arc<MagnetCore>>,
+    related: Entity<super::browser::BrowserPage>,
     nodes: Vec<TagTreeNode>,
     tree: Entity<TreeState>,
     _tree_subscription: Option<Subscription>,
@@ -36,13 +37,88 @@ pub struct TagsPage {
     color: Entity<InputState>,
     color_picker: Entity<ColorPickerState>,
     _color_subscriptions: Vec<Subscription>,
-    confirm_delete: bool,
     error: Option<String>,
     can_undo: bool,
     can_redo: bool,
+    drag_scroll_speed: f32,
+    drag_scroll_running: bool,
 }
 
 impl TagsPage {
+    pub(crate) fn render_related(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.selected.is_some() {
+            return self.related.clone().into_any_element();
+        }
+        let unused = self.nodes.iter().filter(|node| node.tag.file_link_count == 0).count();
+        let links: usize = self.nodes.iter().map(|node| node.tag.file_link_count as usize).sum();
+        let mut popular: Vec<_> = self.nodes.iter().filter(|node| node.tag.file_link_count > 0).collect();
+        popular.sort_by_key(|node| std::cmp::Reverse(node.tag.file_link_count));
+        div()
+            .id("tag-library-overview")
+            .size_full()
+            .overflow_y_scroll()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(Label::new("Tag overview"))
+            .child(format!("{} tags · {} unused · {} file links", self.nodes.len(), unused, links))
+            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Select a tag to browse its files."))
+            .child(Separator::horizontal())
+            .child(Label::new("Most used"))
+            .children(popular.into_iter().take(20).map(|node| {
+                let id = node.tag.id;
+                div().id(("popular-tag", id as u64)).flex().items_center().gap_2()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |page, _, window, cx| page.select(id, window, cx)))
+                    .child(super::tag_chip(&node.tag.name, node.tag.color.as_deref()))
+                    .child(format!("{} files", node.tag.file_link_count))
+            }))
+            .into_any_element()
+    }
+
+    pub(crate) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self
+            .selected
+            .and_then(|id| self.nodes.iter().find(|n| n.tag.id == id));
+        div()
+            .id("tag-inspector")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_none(&selected, |el| {
+                el.child("Select a tag to view its details.")
+            })
+            .when_some(selected, |el, node| {
+                el.child(super::tag_chip(&node.tag.name, node.tag.color.as_deref()))
+                    .child(format!("Linked files: {}", node.tag.file_link_count))
+                    .child(format!(
+                        "Parent: {}",
+                        node.parent_tag_id
+                            .and_then(|id| self.nodes.iter().find(|n| n.tag.id == id))
+                            .map_or("None", |n| n.tag.name.as_str())
+                    ))
+                    .child(tag_editor(self, cx.entity().downgrade(), node.tag.id))
+                    .child(Separator::horizontal())
+                    .child(Label::new("Variants"))
+                    .when(!node.has_children, |el| el.child("No child tags"))
+                    .children(
+                        self.nodes
+                            .iter()
+                            .filter(|n| n.parent_tag_id == Some(node.tag.id))
+                            .map(|n| {
+                                let id = n.tag.id;
+                                div().id(("tag-variant", id as u64)).cursor_pointer()
+                                    .on_click(cx.listener(move |page, _, window, cx| page.select(id, window, cx)))
+                                    .child(super::tag_chip(&n.tag.name, n.tag.color.as_deref()))
+                            }),
+                    )
+            })
+            .into_any_element()
+    }
     pub fn new(core: Option<Arc<MagnetCore>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let color = cx.new(|cx| InputState::new(window, cx).placeholder("#RRGGBB"));
         let color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
@@ -62,6 +138,7 @@ impl TagsPage {
                     .update(cx, |input, cx| input.set_value(hex, window, cx));
             });
         let mut page = Self {
+            related: cx.new(|cx| super::browser::BrowserPage::new_related(core.clone(), window, cx)),
             core,
             nodes: vec![],
             tree: cx.new(|cx| TreeState::new(cx)),
@@ -77,10 +154,11 @@ impl TagsPage {
             color,
             color_picker,
             _color_subscriptions: vec![input_subscription, picker_subscription],
-            confirm_delete: false,
             error: None,
             can_undo: false,
             can_redo: false,
+            drag_scroll_speed: 0.,
+            drag_scroll_running: false,
         };
         page._filter_subscription = Some(cx.subscribe(&page.filter, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -122,6 +200,8 @@ impl TagsPage {
                 if !self.nodes.iter().any(|n| Some(n.tag.id) == self.selected) {
                     self.selected = None;
                     self.parent = None;
+                } else {
+                    self.related.update(cx, |page, cx| page.refresh_tab(cx));
                 }
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -162,13 +242,13 @@ impl TagsPage {
         self.tree_items = items;
     }
 
-    fn select(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn select(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(node) = self.nodes.iter().find(|n| n.tag.id == id) {
             let name = node.tag.name.clone();
             let color = node.tag.color.clone().unwrap_or_default();
+            let changed = self.selected != Some(id);
             self.parent = node.parent_tag_id;
             self.selected = Some(id);
-            self.confirm_delete = false;
             self.error = None;
             if let Some(item) = self.tree_items.get(&id) {
                 self.tree
@@ -177,6 +257,9 @@ impl TagsPage {
             self.name
                 .update(cx, |input, cx| input.set_value(name, window, cx));
             set_color(&self.color, &self.color_picker, &color, window, cx);
+            if changed {
+                self.related.update(cx, |page, cx| page.open_tag_files(id, window, cx));
+            }
             cx.notify();
         }
     }
@@ -192,6 +275,67 @@ impl TagsPage {
         item.clone().expanded(!item.is_expanded());
         self.rebuild_tree(false, cx);
         cx.notify();
+    }
+
+    fn set_all_branches(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        for item in self.tree_items.values().filter(|item| item.is_folder()) {
+            item.clone().expanded(expanded);
+        }
+        self.rebuild_tree(false, cx);
+        cx.notify();
+    }
+
+    fn update_drag_scroll(&mut self, event: &DragMoveEvent<DragTag>, cx: &mut Context<Self>) {
+        let bounds = event.bounds;
+        let pos = event.event.position;
+        let edge = 48_f32.min(bounds.size.height.as_f32() / 3.);
+        let x = (pos.x - bounds.origin.x).as_f32();
+        let y = (pos.y - bounds.origin.y).as_f32();
+        self.drag_scroll_speed = if edge <= 0. || x < -40. || x > bounds.size.width.as_f32() + 40. {
+            0.
+        } else if y < edge {
+            -((edge - y) / edge).clamp(0., 1.) * 14.
+        } else if y > bounds.size.height.as_f32() - edge {
+            ((y - bounds.size.height.as_f32() + edge) / edge).clamp(0., 1.) * 14.
+        } else {
+            0.
+        };
+        if self.drag_scroll_speed != 0. && !self.drag_scroll_running {
+            self.drag_scroll_running = true;
+            let timer = cx.background_executor().clone();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    timer.timer(std::time::Duration::from_millis(16)).await;
+                    let Ok(done) = this.update(cx, |page, cx| {
+                        if !cx.has_active_drag() || page.drag_scroll_speed == 0. {
+                            page.drag_scroll_speed = 0.;
+                            page.drag_scroll_running = false;
+                            return true;
+                        }
+                        let handle = page
+                            .tree
+                            .read(cx)
+                            .scroll_handle()
+                            .0
+                            .borrow()
+                            .base_handle
+                            .clone();
+                        let offset = handle.offset();
+                        let max = handle.max_offset().y;
+                        let y = (offset.y - px(page.drag_scroll_speed)).clamp(-max, px(0.));
+                        handle.set_offset(point(offset.x, y));
+                        cx.notify();
+                        false
+                    }) else {
+                        break;
+                    };
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     }
 
     fn action(&mut self, action: &str, cx: &mut Context<Self>) {
@@ -256,12 +400,7 @@ impl TagsPage {
                 None => return,
             },
             "delete" => match self.selected {
-                Some(id) if self.confirm_delete => core.delete_tag(id),
-                Some(_) => {
-                    self.confirm_delete = true;
-                    cx.notify();
-                    return;
-                }
+                Some(id) => core.delete_tag(id),
                 None => return,
             },
             "undo" => core.undo_last_tag_operation().map(|_| ()),
@@ -271,7 +410,6 @@ impl TagsPage {
         match result {
             Ok(()) => {
                 self.error = None;
-                self.confirm_delete = false;
                 if action == "delete" {
                     self.selected = None;
                     self.parent = None;
@@ -281,6 +419,48 @@ impl TagsPage {
             Err(e) => self.error = Some(e.to_string()),
         }
         cx.notify();
+    }
+
+    fn open_delete(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tag) = self.nodes.iter().find(|node| node.tag.id == id) else {
+            return;
+        };
+        let message = format!("Delete tag \"{}\"?", tag.tag.name);
+        let target = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let target = target.clone();
+            dialog.title("Delete tag").centered().child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(message.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                Button::new("cancel-delete-tag")
+                                    .label("Cancel")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            )
+                            .child(
+                                Button::new("confirm-delete-tag")
+                                    .danger()
+                                    .label("Delete")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = target.update(cx, |page, cx| {
+                                            if page.selected == Some(id) {
+                                                page.action("delete", cx);
+                                            }
+                                        });
+                                        window.close_dialog(cx);
+                                    }),
+                            ),
+                    ),
+            )
+        });
     }
 
     fn move_tag(
@@ -308,16 +488,69 @@ impl TagsPage {
     }
 
     fn open_create(&mut self, parent: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else {
+            return;
+        };
         let target = cx.entity().downgrade();
+        CreateTag::open(
+            core,
+            self.nodes.clone(),
+            parent,
+            String::new(),
+            move |tag, window, cx| {
+                let _ = target.update(cx, |page, cx| {
+                    page.error = None;
+                    page.refresh(cx);
+                    page.select(tag.id, window, cx);
+                });
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+pub(super) struct CreateTag {
+    core: Arc<MagnetCore>,
+    on_created: std::rc::Rc<dyn Fn(magnet_core::models::tag::Tag, &mut Window, &mut App)>,
+    name: Entity<InputState>,
+    _name_subscription: Subscription,
+    parent: Entity<SelectState<Vec<String>>>,
+    parents: Vec<Option<i64>>,
+    parent_colors: Vec<Option<String>>,
+    color: Entity<InputState>,
+    picker: Entity<ColorPickerState>,
+    _color_subscriptions: Vec<Subscription>,
+    error: Option<String>,
+}
+
+impl CreateTag {
+    pub(super) fn open(
+        core: Arc<MagnetCore>,
+        nodes: Vec<TagTreeNode>,
+        parent: Option<i64>,
+        initial_name: String,
+        on_created: impl Fn(magnet_core::models::tag::Tag, &mut Window, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let on_created = std::rc::Rc::new(on_created);
         let mut parents = vec![None];
+        let mut parent_colors = vec![None];
         let mut labels = vec!["No parent (root)".to_string()];
-        for node in &self.nodes {
+        for node in &nodes {
             parents.push(Some(node.tag.id));
+            parent_colors.push(node.tag.color.clone());
             labels.push(format!("{}{}", "› ".repeat(node.depth), node.tag.name));
         }
         let selected = parents.iter().position(|id| *id == parent).unwrap_or(0);
+        let initial_color = parent_colors[selected].clone().unwrap_or_default();
         let form = cx.new(|cx| {
-            let name = cx.new(|cx| InputState::new(window, cx).placeholder("Tag name"));
+            let name = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Tag name")
+                    .default_value(initial_name.clone())
+            });
             let subscription = cx.subscribe_in(
                 &name,
                 window,
@@ -327,13 +560,69 @@ impl TagsPage {
                     }
                 },
             );
+            let color = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("#RRGGBB")
+                    .default_value(initial_color.clone())
+            });
+            let picker = cx.new(|cx| {
+                let picker = ColorPickerState::new(window, cx);
+                match super::tag_color(Some(&initial_color)) {
+                    Some(color) => picker.default_value(color),
+                    None => picker,
+                }
+            });
+            let parent =
+                cx.new(|cx| SelectState::new(labels, Some(IndexPath::new(selected)), window, cx));
+            let color_sub = cx.subscribe_in(
+                &color,
+                window,
+                |this: &mut CreateTag, input, event, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        sync_picker(&this.picker, &input.read(cx).value(), window, cx);
+                    }
+                },
+            );
+            let picker_sub = cx.subscribe_in(
+                &picker,
+                window,
+                |this: &mut CreateTag, _, event, window, cx| {
+                    let ColorPickerEvent::Change(value) = event;
+                    let hex = value
+                        .map(|color| Hsla { a: 1., ..color }.to_hex())
+                        .unwrap_or_default();
+                    this.color
+                        .update(cx, |input, cx| input.set_value(hex, window, cx));
+                },
+            );
+            let parent_sub = cx.subscribe_in(
+                &parent,
+                window,
+                |this: &mut CreateTag, select, event: &SelectEvent<Vec<String>>, window, cx| {
+                    if matches!(event, SelectEvent::Confirm(_)) {
+                        let color = select
+                            .read(cx)
+                            .selected_index(cx)
+                            .and_then(|index| this.parent_colors.get(index.row))
+                            .cloned()
+                            .flatten()
+                            .unwrap_or_default();
+                        set_color(&this.color, &this.picker, &color, window, cx);
+                        cx.notify();
+                    }
+                },
+            );
             CreateTag {
-                target,
+                core,
+                on_created,
                 name,
                 _name_subscription: subscription,
-                parent: cx
-                    .new(|cx| SelectState::new(labels, Some(IndexPath::new(selected)), window, cx)),
+                parent,
                 parents,
+                parent_colors,
+                color,
+                picker,
+                _color_subscriptions: vec![color_sub, picker_sub, parent_sub],
                 error: None,
             }
         });
@@ -345,42 +634,31 @@ impl TagsPage {
                 .child(form.clone())
         });
     }
-}
 
-struct CreateTag {
-    target: WeakEntity<TagsPage>,
-    name: Entity<InputState>,
-    _name_subscription: Subscription,
-    parent: Entity<SelectState<Vec<String>>>,
-    parents: Vec<Option<i64>>,
-    error: Option<String>,
-}
-
-impl CreateTag {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().to_string();
+        let value = self.color.read(cx).value().to_string();
+        let hex = value.trim().trim_start_matches('#');
+        if !value.trim().is_empty()
+            && (hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            self.error = Some("Enter a color as #RRGGBB.".into());
+            cx.notify();
+            return;
+        }
+        let color = (!hex.is_empty()).then(|| format!("#{}", hex.to_uppercase()));
         let parent = self
             .parent
             .read(cx)
             .selected_index(cx)
             .and_then(|index| self.parents.get(index.row).copied().flatten());
-        let result = self.target.update(cx, |page, cx| {
-            let Some(core) = &page.core else {
-                return Err("Library is unavailable".to_string());
-            };
-            let tag = core
-                .create_tag_with_parent(name.trim(), None, None, parent)
-                .map_err(|e| e.to_string())?;
-            page.error = None;
-            page.refresh(cx);
-            page.select(tag.id, window, cx);
-            Ok(())
-        });
-        match result {
-            Ok(Ok(())) => window.close_dialog(cx),
-            Ok(Err(error)) => {
-                self.error = Some(error);
-                cx.notify();
+        match self
+            .core
+            .create_tag_with_parent(name.trim(), color, None, parent)
+        {
+            Ok(tag) => {
+                (self.on_created)(tag, window, cx);
+                window.close_dialog(cx);
             }
             Err(error) => {
                 self.error = Some(error.to_string());
@@ -405,6 +683,15 @@ impl Render for CreateTag {
             )
             .child(Label::new("Parent tag"))
             .child(Select::new(&self.parent))
+            .child(Label::new("Color"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ColorPicker::new(&self.picker).accessibility_label("Pick tag color"))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.color))),
+            )
             .when_some(self.error.clone(), |el, error| {
                 el.child(Alert::error("create-tag-error", error))
             })
@@ -555,7 +842,6 @@ fn tag_editor(state: &TagsPage, target: WeakEntity<TagsPage>, id: i64) -> AnyEle
         .parent
         .and_then(|id| state.nodes.iter().find(|n| n.tag.id == id))
         .map(|n| n.tag.color.clone().unwrap_or_default());
-    let confirm = state.confirm_delete;
     let save = target.clone();
     let delete = target.clone();
 
@@ -613,18 +899,15 @@ fn tag_editor(state: &TagsPage, target: WeakEntity<TagsPage>, id: i64) -> AnyEle
                 .flex()
                 .justify_between()
                 .gap_2()
-                .child(
-                    Button::new("delete-tag")
-                        .label(if confirm { "Confirm delete" } else { "Delete" })
-                        .on_click(move |_, _, cx| {
-                            let _ = delete.update(cx, |page, cx| {
-                                if page.selected != Some(id) {
-                                    return;
-                                }
-                                page.action("delete", cx);
-                            });
-                        }),
-                )
+                .child(Button::new("delete-tag").danger().label("Delete").on_click(
+                    move |_, window, cx| {
+                        let _ = delete.update(cx, |page, cx| {
+                            if page.selected == Some(id) {
+                                page.open_delete(id, window, cx);
+                            }
+                        });
+                    },
+                ))
                 .child(
                     div()
                         .flex()
@@ -704,160 +987,121 @@ impl Render for TagsPage {
                                     ),
                             ),
                     )
-                    .content(div().flex_1())
-                    .content(
-                        div()
-                            .id("tag-filter-input")
-                            .w(px(200.))
-                            .child(Input::new(&self.filter))
-                            .test_support(),
-                    ),
+                    .content(div().flex_1()),
                 cx,
             ))
+            .child(
+                div().id("tag-filter-input").px_2().py_2().w_full()
+                    .child(Input::new(&self.filter)).test_support(),
+            )
             .when_some(self.error.clone(), |el, error| {
                 el.child(Alert::error("tags-error", error))
             })
             .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_3()
-                    .p_4()
-                    .child(
-                        div()
-                            .id("tag-root-drop")
-                            .flex_1()
-                            .min_h_0()
-                            .on_drop(move |drag: &DragTag, window, cx| {
-                                let _ = root_target.update(cx, |page, cx| {
-                                    page.move_tag(drag.id, None, window, cx)
-                                });
-                            })
-                            .child(
-                                tree(&self.tree, move |ix, entry, selected, _, _| {
-                                    let id: i64 = entry.item().id.parse().unwrap();
-                                    let name = entry.item().label.to_string();
-                                    let color = colors.get(&id).and_then(|c| c.as_deref());
-                                    let click = target.clone();
-                                    let toggle = target.clone();
-                                    let drop = drag_target.clone();
-                                    let drag_name = name.clone();
-                                    ListItem::new(ix)
-                                        .selected(selected)
-                                        .justify_start()
-                                        .pl(px(8. + 16. * entry.depth() as f32))
-                                        .on_click(move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            let _ = click
-                                                .update(cx, |page, cx| page.select(id, window, cx));
-                                        })
-                                        .child(
-                                            div()
-                                                .id(("tag-row", id as u64))
-                                                .w_full()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .on_drag(
-                                                    DragTag {
-                                                        id,
-                                                        name: drag_name,
-                                                    },
-                                                    |drag, _, _, cx| cx.new(|_| drag.clone()),
-                                                )
-                                                .drag_over::<DragTag>(|style, _, _, cx| {
-                                                    style.bg(cx.theme().accent)
-                                                })
-                                                .on_drop(move |drag: &DragTag, window, cx| {
-                                                    cx.stop_propagation();
-                                                    let _ = drop.update(cx, |page, cx| {
-                                                        page.move_tag(drag.id, Some(id), window, cx)
-                                                    });
-                                                })
-                                                .child(super::tag_tree_label(
-                                                    &name,
-                                                    color,
-                                                    entry.is_folder().then(|| entry.is_expanded()),
-                                                    ("tag-toggle", id as u64),
-                                                    false,
-                                                    move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let _ = toggle.update(cx, |page, cx| {
-                                                            page.toggle_branch(id, cx)
-                                                        });
-                                                    },
-                                                ))
-                                                .test_support(),
-                                        )
-                                })
-                                .context_menu(move |_, entry, menu, _, _| {
-                                    let id: i64 = entry.item().id.parse().unwrap();
-                                    let target = menu_target.clone();
-                                    let create = target.clone();
-                                    menu.item(PopupMenuItem::new("Edit tag").on_click(
-                                        move |_, window, cx| {
-                                            let _ = target
-                                                .update(cx, |page, cx| page.select(id, window, cx));
-                                        },
-                                    ))
-                                    .item(
-                                        PopupMenuItem::new("Add child tag…").on_click(
-                                            move |_, window, cx| {
-                                                let _ = create.update(cx, |page, cx| {
-                                                    page.open_create(Some(id), window, cx)
+                div().flex().flex_1().min_h_0().gap_3().p_4().child(
+                    div()
+                        .id("tag-root-drop")
+                        .flex_1()
+                        .min_h_0()
+                        .on_drag_move::<DragTag>(cx.listener(|page, event, _, cx| {
+                            page.update_drag_scroll(event, cx);
+                        }))
+                        .on_drop(move |drag: &DragTag, window, cx| {
+                            let _ = root_target
+                                .update(cx, |page, cx| page.move_tag(drag.id, None, window, cx));
+                        })
+                        .child(
+                            tree(&self.tree, move |ix, entry, selected, _, _| {
+                                let id: i64 = entry.item().id.parse().unwrap();
+                                let name = entry.item().label.to_string();
+                                let color = colors.get(&id).and_then(|c| c.as_deref());
+                                let click = target.clone();
+                                let toggle = target.clone();
+                                let drop = drag_target.clone();
+                                let drag_name = name.clone();
+                                ListItem::new(ix)
+                                    .selected(selected)
+                                    .justify_start()
+                                    .h(super::TAG_TREE_ROW_HEIGHT)
+                                    .py_0()
+                                    .pl(px(8. + 16. * entry.depth() as f32))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = click
+                                            .update(cx, |page, cx| page.select(id, window, cx));
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("tag-row", id as u64))
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .on_drag(
+                                                DragTag {
+                                                    id,
+                                                    name: drag_name,
+                                                },
+                                                |drag, _, _, cx| cx.new(|_| drag.clone()),
+                                            )
+                                            .drag_over::<DragTag>(|style, _, _, cx| {
+                                                style.bg(cx.theme().accent)
+                                            })
+                                            .on_drop(move |drag: &DragTag, window, cx| {
+                                                cx.stop_propagation();
+                                                let _ = drop.update(cx, |page, cx| {
+                                                    page.move_tag(drag.id, Some(id), window, cx)
                                                 });
-                                            },
-                                        ),
+                                            })
+                                            .child(super::tag_tree_label(
+                                                &name,
+                                                color,
+                                                entry.is_folder().then(|| entry.is_expanded()),
+                                                ("tag-toggle", id as u64),
+                                                false,
+                                                move |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                    let _ = toggle.update(cx, |page, cx| {
+                                                        page.toggle_branch(id, cx)
+                                                    });
+                                                },
+                                            ))
+                                            .test_support(),
                                     )
-                                })
-                                .size_full(),
-                            )
-                            .test_support(),
-                    )
-                    .child(
-                        div()
-                            .id("tag-details")
-                            .w(px(300.))
-                            .flex_shrink_0()
-                            .min_h_0()
-                            .border_l_1()
-                            .border_color(cx.theme().border)
-                            .pl_3()
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .child(Label::new("Tag details"))
-                            .when_some(
-                                self.selected
-                                    .and_then(|id| self.nodes.iter().find(|n| n.tag.id == id)),
-                                |el, node| {
-                                    el.child(super::tag_chip(
-                                        &node.tag.name,
-                                        node.tag.color.as_deref(),
-                                    ))
-                                    .child(format!("{} linked files", node.tag.file_link_count))
-                                    .child(format!(
-                                        "Parent: {}",
-                                        node.parent_tag_id
-                                            .and_then(|id| self
-                                                .nodes
-                                                .iter()
-                                                .find(|n| n.tag.id == id))
-                                            .map_or("None", |n| n.tag.name.as_str())
-                                    ))
-                                    .child(tag_editor(
-                                        self,
-                                        cx.entity().downgrade(),
-                                        node.tag.id,
-                                    ))
-                                },
-                            )
-                            .when(self.selected.is_none(), |el| {
-                                el.child("Select a tag to edit its details.")
-                            }),
-                    ),
+                            })
+                            .context_menu(move |_, entry, menu, _, _| {
+                                let id: i64 = entry.item().id.parse().unwrap();
+                                let target = menu_target.clone();
+                                let create = target.clone();
+                                let collapse = target.clone();
+                                let expand = target.clone();
+                                menu.item(PopupMenuItem::new("Edit tag").on_click(
+                                    move |_, window, cx| {
+                                        let _ = target
+                                            .update(cx, |page, cx| page.select(id, window, cx));
+                                    },
+                                ))
+                                .item(
+                                    PopupMenuItem::new("Add child tag…").on_click(
+                                        move |_, window, cx| {
+                                            let _ = create.update(cx, |page, cx| {
+                                                page.open_create(Some(id), window, cx)
+                                            });
+                                        },
+                                    ),
+                                )
+                                .separator()
+                                .item(PopupMenuItem::new("Collapse all").on_click(move |_, _, cx| {
+                                    let _ = collapse.update(cx, |page, cx| page.set_all_branches(false, cx));
+                                }))
+                                .item(PopupMenuItem::new("Expand all").on_click(move |_, _, cx| {
+                                    let _ = expand.update(cx, |page, cx| page.set_all_branches(true, cx));
+                                }))
+                            })
+                            .size_full(),
+                        )
+                        .test_support(),
+                ),
             )
     }
 }
@@ -873,6 +1117,43 @@ mod ui_tests {
     };
     use magnet_core::{MagnetCore, paths::CorePaths};
     use std::sync::Arc;
+
+    struct TagEditorView {
+        page: gpui_kit::gpui::Entity<TagsPage>,
+        _subscription: gpui_kit::gpui::Subscription,
+    }
+
+    impl gpui_kit::gpui::Render for TagEditorView {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::gpui::Window,
+            cx: &mut gpui_kit::gpui::Context<Self>,
+        ) -> impl gpui_kit::gpui::IntoElement {
+            use gpui_kit::gpui::*;
+            div()
+                .size_full()
+                .flex()
+                .child(div().flex_1().child(self.page.clone()))
+                .child(
+                    div()
+                        .w(px(300.))
+                        .child(self.page.update(cx, |page, cx| page.render_inspector(cx))),
+                )
+        }
+    }
+
+    impl TagEditorView {
+        fn new(
+            page: gpui_kit::gpui::Entity<TagsPage>,
+            cx: &mut gpui_kit::gpui::Context<Self>,
+        ) -> Self {
+            let subscription = cx.observe(&page, |_, _, cx| cx.notify());
+            Self {
+                page,
+                _subscription: subscription,
+            }
+        }
+    }
 
     #[gpui_kit::test]
     fn filter_keeps_ancestors_and_restores_tree(cx: &mut TestAppContext) {
@@ -918,9 +1199,19 @@ mod ui_tests {
         cx.update(gpui_kit::init);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let page = cx.new(|cx| TagsPage::new(Some(core.clone()), window, cx));
-            Root::new(page, window, cx)
+            let view = cx.new(|cx| TagEditorView::new(page, cx));
+            Root::new(view, window, cx)
         });
-        let page = cx.update(|_, cx| root.read(cx).view().clone().downcast::<TagsPage>().unwrap());
+        let page = cx.update(|_, cx| {
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<TagEditorView>()
+                .unwrap()
+                .read(cx)
+                .page
+                .clone()
+        });
         cx.update(|window, cx| window.click("open-create-tag", cx));
         cx.run_until_parked();
         cx.update(|window, cx| window.click("create-tag-input", cx));
@@ -935,8 +1226,15 @@ mod ui_tests {
         cx.run_until_parked();
         cx.update(|window, cx| {
             window.click("delete-tag", cx);
-            assert!(page.read(cx).confirm_delete);
-            window.click("delete-tag", cx);
+            assert_eq!(page.read(cx).nodes.len(), 1);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("cancel-delete-tag", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("delete-tag", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.click("confirm-delete-tag", cx);
             assert!(page.read(cx).nodes.is_empty());
         });
         cx.run_until_parked();
@@ -958,9 +1256,19 @@ mod ui_tests {
         cx.update(gpui_kit::init);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let page = cx.new(|cx| TagsPage::new(Some(core.clone()), window, cx));
-            Root::new(page, window, cx)
+            let view = cx.new(|cx| TagEditorView::new(page, cx));
+            Root::new(view, window, cx)
         });
-        let page = cx.update(|_, cx| root.read(cx).view().clone().downcast::<TagsPage>().unwrap());
+        let page = cx.update(|_, cx| {
+            root.read(cx)
+                .view()
+                .clone()
+                .downcast::<TagEditorView>()
+                .unwrap()
+                .read(cx)
+                .page
+                .clone()
+        });
         cx.update(|window, cx| {
             window.drag_to(
                 ("tag-row", child.id as u64),
@@ -1042,7 +1350,9 @@ mod ui_tests {
         let temp = tempfile::tempdir().unwrap();
         let core =
             Arc::new(MagnetCore::open_with_paths(CorePaths::from_data_dir(temp.path())).unwrap());
-        let parent = core.create_tag("Parent", None, None).unwrap();
+        let parent = core
+            .create_tag("Parent", Some("#438DD5".into()), None)
+            .unwrap();
         cx.update(gpui_kit::init);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let page = cx.new(|cx| TagsPage::new(Some(core.clone()), window, cx));
@@ -1066,6 +1376,7 @@ mod ui_tests {
                 .find(|n| n.tag.name == "Child")
                 .unwrap();
             assert_eq!(child.parent_tag_id, Some(parent.id));
+            assert_eq!(child.tag.color.as_deref(), Some("#438DD5"));
         });
     }
 
