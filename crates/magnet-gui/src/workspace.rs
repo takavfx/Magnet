@@ -242,7 +242,6 @@ impl WorkspacePanel {
         }).detach();
     }
 
-    #[cfg(test)]
     pub(crate) fn inspector_visible(&self) -> bool {
         self.inspector_visible
     }
@@ -253,9 +252,9 @@ impl WorkspacePanel {
                 return format!("Browser · {}", page.read(cx).tab_title());
             }
             WorkspaceContent::Inspector { .. } => "Information",
-            WorkspaceContent::LocalGraph { .. } => "Local graph",
+            WorkspaceContent::LocalGraph { .. } => "Local Graph",
             WorkspaceContent::Graph(_) => "Graph",
-            WorkspaceContent::Tags(_) => "Tag manager",
+            WorkspaceContent::Tags(_) => "Tag Manager",
             WorkspaceContent::Settings(_) => "Settings",
         }
         .to_string()
@@ -320,23 +319,7 @@ impl Panel for WorkspacePanel {
         let Some(root) = crate::app::app_entity(window, cx) else {
             return menu;
         };
-        let collapsed = root.read(cx).sidebar_collapsed();
         let inspector_root = root.downgrade();
-        let root = root.downgrade();
-        let menu = menu.item(
-            PopupMenuItem::new(if collapsed {
-                "Show sidebar"
-            } else {
-                "Hide sidebar"
-            })
-            .icon(IconName::PanelLeft)
-            .on_click(move |_, window, cx| {
-                let root = root.clone();
-                window.defer(cx, move |_, cx| {
-                    let _ = root.update(cx, |root, cx| root.toggle_sidebar(cx));
-                });
-            }),
-        );
         if matches!(
             self.content,
             WorkspaceContent::Browser { .. }
@@ -396,6 +379,7 @@ impl Panel for WorkspacePanel {
                     },
                 )
                 .child(crate::workspace_dock::add_tab_button(cx))
+                .into_any_element()
         })
     }
 }
@@ -433,6 +417,7 @@ fn tab_with_inspector(
 
 impl Render for WorkspacePanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::app::defer_menu_sync(window, cx);
         let content = match &self.content {
             WorkspaceContent::Browser { page, .. } => Some(page.clone().into_any_element()),
             WorkspaceContent::Graph(page) => Some(page.clone().into_any_element()),

@@ -37,6 +37,14 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
 
     Ok(AppSettings {
         language: read_setting(&conn, "language")?.unwrap_or(defaults.language),
+        local_graph_depth: read_setting(&conn, "local_graph_depth")?
+            .and_then(|value| value.parse::<u32>().ok())
+            .map(|depth| if depth == 0 { 3 } else { depth.min(3) })
+            .unwrap_or(defaults.local_graph_depth),
+        typography: read_setting(&conn, "typography")?
+            .and_then(|value| serde_json::from_str::<crate::models::settings::TypographySettings>(&value).ok())
+            .filter(|value| value.valid())
+            .unwrap_or_default(),
         default_browser_view: read_setting(&conn, "default_browser_view")?
             .filter(|v| matches!(v.as_str(), "icons" | "list" | "gallery"))
             .unwrap_or(defaults.default_browser_view),
@@ -85,6 +93,12 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
 }
 
 pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSettings> {
+    if !(1..=3).contains(&next.local_graph_depth) {
+        return Err(CoreError::InvalidInput("Link depth must be between 1 and 3".into()));
+    }
+    if !next.typography.valid() {
+        return Err(CoreError::InvalidInput("Font sizes must be between 10 and 24".into()));
+    }
     let graph = &next.graph_display;
     if !(2..=32).contains(&graph.node_size)
         || [
@@ -173,6 +187,16 @@ pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSett
     for (key, value) in pairs {
         upsert_setting(&tx, key, value)?;
     }
+    upsert_setting(
+        &tx,
+        "local_graph_depth",
+        &next.local_graph_depth.to_string(),
+    )?;
+    upsert_setting(
+        &tx,
+        "typography",
+        &serde_json::to_string(&next.typography).map_err(|e| CoreError::InvalidInput(e.to_string()))?,
+    )?;
     upsert_setting(
         &tx,
         "graph_display",

@@ -1,11 +1,13 @@
 use gpui_kit::base::{Side, h_flex};
 use gpui_kit::component::{
-    ActiveTheme, Icon, Root, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt,
+    ActiveTheme, Icon, IconName, Root, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     dock::{
         DockArea, DockEvent, DockLayout, DockPlacement, DockSkin, PaneRef, PanelId, panel_handle,
     },
+    menu::PopupMenuItem,
+    notification::Notification,
     sidebar::*,
     status_bar::StatusBar,
 };
@@ -71,6 +73,7 @@ pub(crate) struct AppRoot {
     _graph_navigation_subscription: Subscription,
     _quit_subscription: Subscription,
     _appearance_subscription: Subscription,
+    _bookmarks_subscription: Subscription,
     dock: Entity<DockArea>,
     panels: [Entity<WorkspacePanel>; 4],
     browser_panels: HashMap<u64, Entity<WorkspacePanel>>,
@@ -103,15 +106,86 @@ pub(crate) fn update_app(
     }
 }
 
+pub(crate) fn dispatch_menu(cx: &mut App, command: menu::Command) {
+    use menu::Command as C;
+    match command {
+        C::Hide => return cx.hide(),
+        C::HideOthers => return cx.hide_other_apps(),
+        C::ShowAll => return cx.unhide_other_apps(),
+        C::BringAllToFront => return bring_windows_forward(cx),
+        _ => {}
+    }
+    let Some(handle) = cx.active_window() else { return };
+    let Some(root) = handle.downcast::<Root>() else { return };
+    let _ = root.update(cx, |root, window, cx| {
+        let view = root.view().clone();
+        if let Ok(app) = view.clone().downcast::<AppRoot>() {
+            app.update(cx, |app, cx| app.handle_menu(command, window, cx));
+        } else if view.downcast::<SettingsWindow>().is_ok() {
+            match command {
+                C::CloseTab => window.remove_window(),
+                C::Minimize => window.minimize_window(),
+                C::Zoom => window.zoom_window(),
+                C::About | C::Help | C::Shortcuts => show_menu_dialog(command, None, window, cx),
+                _ => {}
+            }
+        }
+    });
+}
+
+pub(crate) fn defer_menu_sync(window: &Window, cx: &mut App) {
+    if !window.is_window_active() {
+        return;
+    }
+    let handle = window.window_handle();
+    cx.defer(move |cx| {
+        update_app(handle, cx, |root, window, cx| {
+            if window.is_window_active() {
+                menu::sync(root.menu_state(cx), cx);
+            }
+        });
+    });
+}
+
+fn show_menu_dialog(command: menu::Command, library: Option<String>, window: &mut Window, cx: &mut App) {
+    use menu::Command as C;
+    let (title, content) = match command {
+        C::About => ("About Magnet", format!("Magnet {}", env!("CARGO_PKG_VERSION"))),
+        C::Help => ("Magnet Help", "Browse your library, organize files with tags, and explore connections in Graph.".into()),
+        C::Shortcuts => ("Keyboard Shortcuts", "⌘T  New Browser Tab\n⌘O  Open Folder\n⌘W  Close Tab\n⌘R / F5  Refresh\n⌘1 / ⌘2 / ⌘3  Browser views\n⌘⇧G  Go to Folder\n⌘,  Settings".into()),
+        C::LibraryInfo => ("About Library", library.unwrap_or_else(|| "No library".into())),
+        _ => return,
+    };
+    if !window.has_active_dialog(cx) {
+        window.open_dialog(cx, move |dialog, _, _| dialog.title(title).centered().child(content.clone()));
+    }
+}
+
+fn bring_windows_forward(cx: &mut App) {
+    let active = cx.active_window();
+    let mut windows = cx.windows();
+    if let Some(active) = active {
+        windows.retain(|window| *window != active);
+        windows.push(active);
+    }
+    for window in windows {
+        let _ = cx.update_window(window, |_, window, _| window.activate_window());
+    }
+}
+
 struct SettingsWindow {
     page: Entity<SettingsPage>,
     _subscription: Subscription,
 }
 
 impl Render for SettingsWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.is_window_active() {
+            menu::sync(menu::State { settings_window: true, can_close: true, ..Default::default() }, cx);
+        }
         div()
             .size_full()
+            .text_size(px(crate::pages::typography(cx).ui as f32))
             .flex()
             .flex_col()
             .bg(cx.theme().background)
@@ -121,6 +195,85 @@ impl Render for SettingsWindow {
 }
 
 impl AppRoot {
+    fn menu_state(&self, cx: &App) -> menu::State {
+        let panel = if self.current_page == Page::Browser {
+            self.browser_panels.get(&self.browser_page.read(cx).active_id()).cloned()
+        } else {
+            Some(self.panels[panel_for(self.current_page)].clone())
+        };
+        let mut state = menu::State {
+            page: Some(self.current_page),
+            sidebar: !self.settings.sidebar_collapsed,
+            information: panel.as_ref().is_some_and(|panel| panel.read(cx).inspector_visible()),
+            has_library: self.core.as_ref().and_then(|core| core.get_root_directory().ok().flatten()).is_some(),
+            can_close: match self.current_page {
+                Page::Browser => self.browser_page.read(cx).count() > 1,
+                Page::Graph | Page::Tags => self.browser_page.read(cx).count() > 0,
+                Page::Settings => false,
+            },
+            ..Default::default()
+        };
+        if self.current_page == Page::Browser {
+            self.browser_page.read(cx).inspector().read(cx).menu_state(&mut state);
+        }
+        state
+    }
+
+    fn handle_menu(&mut self, command: menu::Command, window: &mut Window, cx: &mut Context<Self>) {
+        use menu::Command as C;
+        match command {
+            C::Settings => self.open_settings(window, cx),
+            C::NewTab => self.open_new_browser_tab(window, cx),
+            C::TagManager => self.set_page(Page::Tags, window, cx),
+            C::Graph => self.set_page(Page::Graph, window, cx),
+            C::ToggleSidebar => self.toggle_sidebar(cx),
+            C::ToggleInformation => self.toggle_current_inspector(cx),
+            C::CloseTab => {
+                let panel = match self.current_page {
+                    Page::Browser if self.browser_page.read(cx).count() > 1 =>
+                        self.browser_panels.get(&self.browser_page.read(cx).active_id()).cloned(),
+                    Page::Graph | Page::Tags => Some(self.panels[panel_for(self.current_page)].clone()),
+                    _ => None,
+                };
+                if let Some(panel) = panel {
+                    self.dock.update(cx, |dock, cx| dock.remove_panel(panel, window, cx));
+                    self.sync_dock(window, cx);
+                }
+            }
+            C::Undo | C::Redo if self.current_page == Page::Tags => {
+                self.tags_page.update(cx, |page, cx| page.menu_history(command == C::Undo, cx));
+            }
+            C::Refresh if self.current_page == Page::Graph => {
+                self.graph_page.update(cx, |page, cx| page.refresh(cx));
+            }
+            C::Layouts => {
+                let (context, panel) = match self.current_page {
+                    Page::Browser => (crate::layout_presets::LayoutContext::Browser,
+                        self.browser_panels.get(&self.browser_page.read(cx).active_id()).cloned()),
+                    Page::Graph => (crate::layout_presets::LayoutContext::Graph,
+                        Some(self.panels[panel_for(Page::Graph)].clone())),
+                    _ => return,
+                };
+                if let (Some(panel), Some(dir)) = (panel, self.layout_storage_dir()) {
+                    crate::layout_presets::open(context, panel.downgrade(), dir, window, cx);
+                }
+            }
+            C::Minimize => window.minimize_window(),
+            C::Zoom => window.zoom_window(),
+            C::BringAllToFront => bring_windows_forward(cx),
+            C::About | C::Help | C::Shortcuts | C::LibraryInfo => {
+                let library = self.core.as_ref().and_then(|core| core.get_root_directory().ok().flatten())
+                    .map(|path| path.display().to_string());
+                show_menu_dialog(command, library, window, cx);
+            }
+            _ if self.current_page == Page::Browser => {
+                let page = self.browser_page.read(cx).inspector();
+                page.update(cx, |page, cx| page.menu_action(command, window, cx));
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
     pub(crate) fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = self.settings_window {
             if cx
@@ -168,6 +321,7 @@ impl AppRoot {
     }
 
     pub(crate) fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        crate::bookmarks::refresh(self.core.as_deref(), cx);
         self.settings_page
             .update(cx, |page, cx| page.refresh(window, cx));
         self.browser_page.update(cx, |tabs, cx| {
@@ -183,6 +337,13 @@ impl AppRoot {
         self.browser_page
             .update(cx, |tabs, cx| tabs.refresh_tag_metadata(cx));
         self.graph_page.update(cx, |_, cx| cx.notify());
+        self.tags_page.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+    pub(crate) fn tags_changed(&mut self, cx: &mut Context<Self>) {
+        self.browser_page.update(cx, |tabs, cx| tabs.refresh(cx));
+        self.tags_page.update(cx, |page, cx| page.refresh(cx));
+        self.graph_page.update(cx, |page, cx| page.refresh(cx));
         cx.notify();
     }
     pub(crate) fn layout_storage_dir(&self) -> Option<std::path::PathBuf> {
@@ -227,6 +388,63 @@ impl AppRoot {
         cx.notify();
     }
 
+    fn open_bookmark(&mut self, path: std::path::PathBuf, new_tab: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let path = path.to_string_lossy().into_owned();
+        self.browser_page.update(cx, |tabs, cx| {
+            if new_tab { tabs.open_folder_tab(path, window, cx); }
+            else { tabs.open_bookmark(path, cx); }
+        });
+        self.sync_browser_panels(window, cx);
+        self.set_page(Page::Browser, window, cx);
+        cx.notify();
+    }
+
+    fn bookmark_group(&self, cx: &mut Context<Self>) -> SidebarGroup<SidebarMenuItem> {
+        let root = cx.entity().downgrade();
+        SidebarGroup::new("Bookmarks").children(crate::bookmarks::paths(cx).into_iter().map(|path| {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+            let click_path = path.clone();
+            let open_root = root.clone();
+            let menu_root = root.clone();
+            SidebarMenuItem::new(name)
+                .my(px(3.))
+                .icon(IconName::Folder)
+                .on_click(move |_, window, cx| {
+                    let path = click_path.clone();
+                    let root = open_root.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = root.update(cx, |root, cx| root.open_bookmark(path, false, window, cx));
+                    });
+                })
+                .context_menu(move |menu, _, _| {
+                    let open = path.clone();
+                    let remove = path.clone();
+                    let open_root = menu_root.clone();
+                    let remove_root = menu_root.clone();
+                    menu.item(PopupMenuItem::new("Open in New Tab").on_click(move |_, window, cx| {
+                        let root = open_root.clone();
+                        let path = open.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = root.update(cx, |root, cx| root.open_bookmark(path, true, window, cx));
+                        });
+                    })).item(PopupMenuItem::new("Remove Bookmark").on_click(move |_, window, cx| {
+                        let root = remove_root.clone();
+                        let path = remove.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = root.update(cx, |root, cx| {
+                                if let Some(core) = &root.core {
+                                    if let Err(error) = crate::bookmarks::set(core, &path, false, cx) {
+                                        window.push_notification(Notification::error(error.to_string()), cx);
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        });
+                    }))
+                })
+        }))
+    }
+
     pub(crate) fn sidebar_collapsed(&self) -> bool {
         self.settings.sidebar_collapsed
     }
@@ -245,6 +463,12 @@ impl AppRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::bookmarks::refresh(core.as_deref(), cx);
+        let bookmarks_subscription = crate::bookmarks::observe(cx, |_: &mut Self, cx| cx.notify());
+        if let Some(settings) = core.as_ref().and_then(|core| core.get_settings().ok()) {
+            crate::pages::set_typography(&settings.typography, cx);
+            crate::pages::set_local_graph_depth(settings.local_graph_depth, cx);
+        }
         if ThemePreference::current(cx) == ThemePreference::System {
             Theme::change(ThemeMode::from(window.appearance()), Some(window), cx);
         }
@@ -484,6 +708,7 @@ impl AppRoot {
             _graph_navigation_subscription: graph_navigation_subscription,
             _quit_subscription: quit_subscription,
             _appearance_subscription: appearance_subscription,
+            _bookmarks_subscription: bookmarks_subscription,
             settings_page,
             settings_window: None,
             settings_opening: false,
@@ -751,6 +976,9 @@ fn active_workspace_panels(dock: &DockArea) -> Vec<PanelId> {
 
 impl Render for AppRoot {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if window.is_window_active() {
+            menu::sync(self.menu_state(cx), cx);
+        }
         let compact_sidebar = window.viewport_size().width < px(760.);
         if self.compact_sidebar != compact_sidebar {
             let sidebar_changed = self.compact_sidebar != compact_sidebar;
@@ -774,6 +1002,7 @@ impl Render for AppRoot {
         }
         div()
             .size_full()
+            .text_size(px(crate::pages::typography(cx).ui as f32))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let modifiers = event.keystroke.modifiers;
                 if this.current_page == Page::Browser
@@ -810,7 +1039,7 @@ impl Render for AppRoot {
                                         .flex_shrink_0()
                                         .object_fit(ObjectFit::Contain),
                                 )
-                                .child(div().text_base().child("Magnet")),
+                                .child(div().text_size(px(crate::pages::typography(cx).heading as f32)).child("Magnet")),
                         )
                         .child(
                             Button::new("titlebar-settings")
@@ -839,6 +1068,20 @@ impl Render for AppRoot {
                                 .collapsible(true)
                                 .collapsed(self.settings.sidebar_collapsed)
                                 .gap_2()
+                                .header(div().flex().justify_end().w_full().child(
+                                    SidebarToggleButton::new()
+                                        .collapsed(self.sidebar_collapsed())
+                                        .accessibility_label(if self.settings.sidebar_collapsed { "Show sidebar" } else { "Hide sidebar" })
+                                        .on_click({
+                                            let root = cx.entity().downgrade();
+                                            move |_, window, cx| {
+                                                let root = root.clone();
+                                                window.defer(cx, move |_, cx| {
+                                                    let _ = root.update(cx, |root, cx| root.toggle_sidebar(cx));
+                                                });
+                                            }
+                                        }),
+                                ))
                                 .child(
                                     SidebarGroup::new("Library").children([
                                         SidebarMenuItem::new("Browser")
@@ -859,7 +1102,7 @@ impl Render for AppRoot {
                                 )
                                 .child(
                                     SidebarGroup::new("Manage").children([SidebarMenuItem::new(
-                                        "Tag manager",
+                                        "Tag Manager",
                                     )
                                     .my(px(3.))
                                     .icon(Icon::default().path("icons/tags.svg"))
@@ -867,7 +1110,8 @@ impl Render for AppRoot {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.set_page(Page::Tags, window, cx);
                                     }))]),
-                                ),
+                                )
+                                .child(self.bookmark_group(cx)),
                         ),
                     )
                     .child(

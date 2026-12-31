@@ -4,8 +4,8 @@ use crate::appearance::ThemePreference;
 use crate::wizard::WizardMode;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{
-    Colorize, Disableable, Icon, IndexPath, WindowExt,
-    button::Button,
+    Colorize, Disableable, Icon, IconName, IndexPath, WindowExt,
+    button::{Button, ButtonVariants},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     label::Label,
     notification::Notification,
@@ -15,6 +15,9 @@ use gpui_kit::component::{
         NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
         SettingsState,
     },
+    status_bar::StatusBar,
+    table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow},
+    toolbar::Toolbar,
     switch::Switch,
 };
 use gpui_kit::gpui::*;
@@ -225,7 +228,7 @@ impl SettingsPage {
             .flex_col()
             .gap_2()
             .child(Label::new("Settings section"))
-            .child(div().text_lg().child(title))
+            .child(div().text_size(px(super::typography(cx).title as f32)).child(title))
             .child(description)
             .into_any_element()
     }
@@ -237,6 +240,8 @@ impl SettingsPage {
         match (core.get_settings(), core.list_libraries()) {
             (Ok(settings), Ok(libraries)) => {
                 self.draft = settings;
+                super::set_typography(&self.draft.typography, cx);
+                super::set_local_graph_depth(self.draft.local_graph_depth, cx);
                 let view = BrowserView::from_setting(&self.draft.default_browser_view);
                 let index = BrowserView::ALL
                     .iter()
@@ -274,7 +279,10 @@ impl SettingsPage {
         self.draft.exclusion_file_patterns = self.excluded_files.read(cx).value().to_string();
         // Graph settings are edited in the graph window independently.
         match core.get_settings() {
-            Ok(current) => self.draft.graph_display = current.graph_display,
+            Ok(current) => {
+                self.draft.graph_display = current.graph_display;
+                self.draft.local_graph_depth = current.local_graph_depth;
+            }
             Err(error) => {
                 self.show_error(format!("Could not load settings: {error}"), cx);
                 return;
@@ -284,6 +292,7 @@ impl SettingsPage {
         match core.update_settings(&self.draft) {
             Ok(settings) => {
                 self.draft = settings;
+                super::set_typography(&self.draft.typography, cx);
                 super::set_graph_appearance(&self.draft.graph_node_colors, cx);
                 if self.theme_preference != self.saved_theme {
                     match self.theme_preference.save(core.data_dir(), cx) {
@@ -546,6 +555,40 @@ fn number(
     .description(description)
 }
 
+fn typography_setting(
+    entity: &Entity<SettingsPage>,
+    title: &'static str,
+    get: fn(&magnet_core::models::settings::TypographySettings) -> i64,
+    set: fn(&mut magnet_core::models::settings::TypographySettings, i64),
+) -> SettingItem {
+    let reader = entity.clone();
+    let writer = entity.clone();
+    SettingItem::new(title, SettingField::number_input(
+        NumberFieldOptions { min: 10., max: 24., step: 1. },
+        move |cx| get(&reader.read(cx).draft.typography) as f64,
+        move |value, cx| edit(&writer, cx, |draft| set(&mut draft.typography, value as i64)),
+    ))
+    .description("Font size in pixels (10–24).")
+    .id(format!("typography-{title}"))
+    .keywords(["typography", "font", "size", title])
+}
+
+fn typography_header(entity: &Entity<SettingsPage>) -> SettingItem {
+    let entity = entity.clone();
+    SettingItem::render(move |_, _, cx| {
+        let entity = entity.clone();
+        // SettingGroup titles are strings; place the action beside the title.
+        let title_offset = -(super::typography(cx).ui as f32 * 1.25 + 16.);
+        div().w_full().relative().h(px(0.))
+            .child(div().absolute().right_0().top(px(title_offset)).child(
+                Button::new("reset-typography").ghost().icon(IconName::RefreshCw)
+                .accessibility_label("Reset font sizes").tooltip("Reset font sizes")
+                .on_click(move |_, _, cx| edit(&entity, cx, |draft| {
+                    draft.typography = Default::default();
+                }))))
+    }).id("typography-header").keywords(["typography", "font", "reset"])
+}
+
 fn library_button(
     entity: Entity<SettingsPage>,
     id: i64,
@@ -559,81 +602,74 @@ fn library_button(
         })
 }
 
-fn library_item(entity: Entity<SettingsPage>, lib: Library) -> SettingItem {
-    let id = lib.id;
-    let name = lib.name.clone();
+fn library_table(entity: Entity<SettingsPage>) -> SettingItem {
     SettingItem::render(move |_, _, cx| {
-        let id = lib.id;
-        let pending = entity.read(cx).delete_pending == Some(id);
-        let remove = entity.clone();
-        let confirm = entity.clone();
-        let cancel = entity.clone();
-        let delete = entity.clone();
-        let delete_file = entity.read(cx).delete_file;
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(Label::new(lib.name.clone()).secondary(if lib.is_active {
-                "Active"
-            } else {
-                ""
-            }))
-            .child(div().text_sm().child(lib.db_path.clone()))
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .child(library_button(entity.clone(), id, "open", "Open location"))
-                    .when(!lib.is_active, |el| {
-                        el.child(library_button(entity.clone(), id, "switch", "Switch"))
-                            .child(Button::new(("remove", id as u64)).label("Remove").on_click(
-                                move |_, _, cx| {
-                                    remove.update(cx, |page, cx| {
-                                        page.delete_pending = Some(id);
-                                        page.delete_file = false;
-                                        cx.notify();
-                                    });
-                                },
-                            ))
-                    }),
-            )
-            .when(pending, |el| {
-                el.child("Confirm removal of this library.")
-                    .child(
-                        Switch::new(("delete-file", id as u64))
-                            .label("Delete database file")
-                            .checked(delete_file)
-                            .on_click(move |checked, _, cx| {
-                                delete.update(cx, |page, cx| {
-                                    page.delete_file = *checked;
-                                    cx.notify();
-                                });
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(library_button(
-                                confirm.clone(),
-                                id,
-                                "delete",
-                                "Confirm removal",
-                            ))
-                            .child(Button::new(("cancel", id as u64)).label("Cancel").on_click(
-                                move |_, _, cx| {
-                                    cancel.update(cx, |page, cx| {
-                                        page.delete_pending = None;
-                                        cx.notify();
-                                    });
-                                },
-                            )),
-                    )
-            })
-    })
-    .id(("library", id as u64))
-    .keywords([name, "library".into()])
+        let page = entity.read(cx);
+        let rows = page.libraries.iter().map(|lib| {
+            let id = lib.id;
+            let pending = page.delete_pending == Some(id);
+            let remove = entity.clone();
+            let cancel = entity.clone();
+            let delete = entity.clone();
+            let delete_file = page.delete_file;
+            TableRow::new()
+                .id(("library-row", id as u64))
+                .child(TableCell::new().w(px(96.)).flex_shrink_0().child(div().min_w_0().truncate().child(lib.name.clone())))
+                .child(TableCell::new().w(px(88.)).flex_shrink_0().child(if lib.is_active { "Active" } else { "Registered" }))
+                .child(TableCell::new().flex_1().min_w_0().child(
+                    div().w_full().min_w_0().flex().flex_col().gap_1()
+                        .child(div().w_full().truncate().child(lib.db_path.clone()))
+                        .when_some(lib.root_path.clone(), |el, root| {
+                            el.child(div().w_full().truncate().text_size(px(super::typography(cx).secondary as f32)).child(root))
+                        }),
+                ))
+                .child(TableCell::new().w(px(156.)).flex_shrink_0().child(
+                    div().flex().flex_col().gap_1()
+                        .child(
+                            div().flex().flex_wrap().gap_1()
+                                .child(library_button(entity.clone(), id, "open", "Open location"))
+                                .when(!lib.is_active, |el| {
+                                    el.child(library_button(entity.clone(), id, "switch", "Switch"))
+                                        .child(Button::new(("remove", id as u64)).danger().label("Remove")
+                                            .on_click(move |_, _, cx| {
+                                                remove.update(cx, |page, cx| {
+                                                    page.delete_pending = Some(id);
+                                                    page.delete_file = false;
+                                                    cx.notify();
+                                                });
+                                            }))
+                                }),
+                        )
+                        .when(pending, |el| {
+                            el.child("Confirm removal of this library.")
+                                .child(Switch::new(("delete-file", id as u64))
+                                    .label("Delete database file").checked(delete_file)
+                                    .on_click(move |checked, _, cx| {
+                                        delete.update(cx, |page, cx| {
+                                            page.delete_file = *checked;
+                                            cx.notify();
+                                        });
+                                    }))
+                                .child(div().flex().gap_1()
+                                    .child(library_button(entity.clone(), id, "delete", "Confirm removal"))
+                                    .child(Button::new(("cancel", id as u64)).label("Cancel")
+                                        .on_click(move |_, _, cx| {
+                                            cancel.update(cx, |page, cx| {
+                                                page.delete_pending = None;
+                                                cx.notify();
+                                            });
+                                        })))
+                        }),
+                ))
+        }).collect::<Vec<_>>();
+        Table::new().id("registered-libraries").accessibility_label("Registered libraries")
+            .child(TableHeader::new().child(TableRow::new()
+                .child(TableHead::new().w(px(96.)).flex_shrink_0().child("Name"))
+                .child(TableHead::new().w(px(88.)).flex_shrink_0().child("Status"))
+                .child(TableHead::new().flex_1().min_w_0().child("Database / root"))
+                .child(TableHead::new().w(px(156.)).flex_shrink_0().child("Actions"))))
+            .child(TableBody::new().children(rows))
+    }).keywords(["registered", "libraries", "database"])
 }
 
 impl SettingsPage {
@@ -650,44 +686,41 @@ impl SettingsPage {
             .keywords([title, "exclude", "patterns"])
         };
         let main_window = self.main_window;
-        let create = SettingItem::render(move |_, _, _| {
-            Button::new("create-library")
-                .label("Create library…")
-                .on_click(move |_, _, cx| {
-                    if let Some(main) = main_window {
-                        cx.defer(move |cx| {
-                            update_app(main, cx, |root, window, cx| {
-                                window.activate_window();
-                                root.open_wizard(WizardMode::Create, window, cx);
-                            })
-                        });
-                    }
-                })
-        })
-        .keywords(["create", "new library"]);
         let health_entity = entity.clone();
-        let health = SettingItem::render(move |_, _, _| {
-            library_button(health_entity.clone(), 0, "health", "Check active library")
-        })
-        .keywords(["health", "integrity"]);
         let missing_core = self.core.clone();
-        let missing = SettingItem::render(move |_, _, _| {
+        let management = SettingItem::render(move |_, _, _| {
+            let health = health_entity.clone();
             let core = missing_core.clone();
-            Button::new("manage-missing-files")
-                .label("Manage missing files…")
-                .disabled(core.is_none())
-                .on_click(move |_, _, cx| {
-                    if let Some(core) = core.clone() {
-                        super::missing_files::open(core, cx);
-                    }
-                })
-        })
-        .keywords(["missing", "relink", "repair"]);
-        let libraries = self
-            .libraries
-            .iter()
-            .cloned()
-            .map(|lib| library_item(entity.clone(), lib));
+            Toolbar::new("library-management-toolbar")
+                .content(Button::new("create-library").outline().icon(IconName::Plus).label("New")
+                    .accessibility_label("Create library").tooltip("Create library…")
+                    .on_click(move |_, _, cx| {
+                        if let Some(main) = main_window {
+                            cx.defer(move |cx| {
+                                update_app(main, cx, |root, window, cx| {
+                                    window.activate_window();
+                                    root.open_wizard(WizardMode::Create, window, cx);
+                                })
+                            });
+                        }
+                    }))
+                .content(Button::new("check-library").outline().label("Check library")
+                    .icon(Icon::default().path("icons/activity.svg"))
+                    .accessibility_label("Check active library").tooltip("Check active library")
+                    .on_click(move |_, window, cx| {
+                        health.update(cx, |page, cx| page.library_action("health", 0, window, cx));
+                    }))
+                .content(Button::new("manage-missing-files").outline().label("Missing files")
+                    .icon(Icon::default().path("icons/file-question.svg"))
+                    .accessibility_label("Manage missing files").tooltip("Manage missing files…")
+                    .disabled(core.is_none())
+                    .on_click(move |_, _, cx| {
+                        if let Some(core) = core.clone() {
+                            super::missing_files::open(core, cx);
+                        }
+                    }))
+        }).keywords(["create", "health", "integrity", "missing", "relink", "repair"]);
+        let libraries = library_table(entity.clone());
         vec![
             SettingPage::new("General")
                 .default_open(true)
@@ -724,6 +757,15 @@ impl SettingsPage {
                         .title("Appearance")
                         .item(theme_setting(&entity)),
                 )
+                .group(SettingGroup::new().title("Typography").items([
+                    typography_header(&entity),
+                    typography_setting(&entity, "UI text", |s| s.ui, |s, v| s.ui = v),
+                    typography_setting(&entity, "Panel headings", |s| s.heading, |s, v| s.heading = v),
+                    typography_setting(&entity, "Tags and tag filters", |s| s.tag, |s, v| s.tag = v),
+                    typography_setting(&entity, "File names", |s| s.filename, |s, v| s.filename = v),
+                    typography_setting(&entity, "Secondary text", |s| s.secondary, |s, v| s.secondary = v),
+                    typography_setting(&entity, "Titles", |s| s.title, |s, v| s.title = v),
+                ]))
                 .group(SettingGroup::new().title("Graph node colors").items([
                     graph_color_setting(&entity, 0, "Files · Light"),
                     graph_color_setting(&entity, 1, "Files · Dark"),
@@ -811,12 +853,7 @@ impl SettingsPage {
                 .group(
                     SettingGroup::new()
                         .title("Library management")
-                        .items([create, health, missing]),
-                )
-                .group(
-                    SettingGroup::new()
-                        .title("Registered libraries")
-                        .items(libraries),
+                        .items([management, libraries]),
                 ),
         ]
     }
@@ -851,9 +888,11 @@ impl Render for SettingsPage {
                         .pages(pages),
                 ),
             )
-            .when_some(self.status.clone(), |el, status| {
-                el.child(div().child(status))
-            })
+            .child(StatusBar::new().left(
+                self.status.clone()
+                    .map(|status| status.lines().collect::<Vec<_>>().join(" · "))
+                    .unwrap_or_else(|| "Settings".into()),
+            ))
     }
 }
 

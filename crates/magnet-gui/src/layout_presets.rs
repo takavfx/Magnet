@@ -73,27 +73,32 @@ pub(crate) fn layout_button(
             let Some(root) = app_entity(window, cx) else {
                 return;
             };
-            let Some(dir) = root.read(cx).layout_storage_dir() else {
-                return;
-            };
-            let panel = cx.entity().downgrade();
-            let presets = read(&dir, context);
-            let dialog = cx.new(|cx| LayoutDialog {
-                panel,
-                error: presets.as_ref().err().cloned(),
-                presets: presets.unwrap_or_default(),
-                context,
-                dir,
-                name: cx.new(|cx| InputState::new(window, cx).placeholder("Layout name")),
-            });
-            window.open_dialog(cx, move |dialog_style, _, _| {
-                dialog_style
-                    .title(context.title())
-                    .centered()
-                    .width(px(420.))
-                    .child(dialog.clone())
-            });
+            let dir = root.read(cx).layout_storage_dir();
+            if let Some(dir) = dir {
+                open(context, cx.entity().downgrade(), dir, window, cx);
+            }
         }))
+}
+
+pub(crate) fn open(
+    context: LayoutContext,
+    panel: WeakEntity<WorkspacePanel>,
+    dir: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let presets = read(&dir, context);
+    let dialog = cx.new(|cx| LayoutDialog {
+        panel,
+        error: presets.as_ref().err().cloned(),
+        presets: presets.unwrap_or_default(),
+        context,
+        dir,
+        name: cx.new(|cx| InputState::new(window, cx).placeholder("Layout name")),
+    });
+    window.open_dialog(cx, move |dialog_style, _, _| {
+        dialog_style.title(context.title()).centered().width(px(420.)).child(dialog.clone())
+    });
 }
 
 struct LayoutDialog {

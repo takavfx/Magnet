@@ -97,8 +97,8 @@ impl Kind {
             Self::Main => "Content",
             Self::Details => "Details",
             Self::Tags => "Tags",
-            Self::LocalGraph => "Local graph",
-            Self::RelatedFiles => "Related files",
+            Self::LocalGraph => "Local Graph",
+            Self::RelatedFiles => "Related Files",
         }
     }
 }
@@ -148,7 +148,7 @@ impl BasePanel for InspectorPane {
 impl Panel for InspectorPane {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if matches!((&self.source, self.kind), (WorkspaceContent::Tags(_), Kind::Main)) {
-            "Tag tree"
+            "Tag Tree"
         } else {
             self.kind.title()
         }

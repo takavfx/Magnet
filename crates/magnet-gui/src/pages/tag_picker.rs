@@ -26,12 +26,19 @@ pub(super) struct TagPicker {
     tree: Entity<TreeState>,
     items: HashMap<i64, TreeItem>,
     selected: Vec<String>,
+    initial: HashMap<String, (i64, usize)>,
+    mixed: HashSet<String>,
+    coverage_error: bool,
     input: Entity<InputState>,
     _subscription: Subscription,
     error: Option<String>,
 }
 
 impl TagPicker {
+    pub(super) fn search_focus(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
+    }
+
     pub(super) fn new(
         target: WeakEntity<BrowserPage>,
         core: Option<Arc<MagnetCore>>,
@@ -52,6 +59,21 @@ impl TagPicker {
                 cx.notify();
             }
         });
+        let coverage = core.as_ref().map(|core| core.list_tag_coverage(&paths));
+        let (initial, error) = match coverage {
+            Some(Ok(tags)) => (
+                tags.into_iter().map(|(tag, count)| (tag.name, (tag.id, count))).collect::<HashMap<_, _>>(),
+                None,
+            ),
+            Some(Err(error)) => (HashMap::new(), Some(error.to_string())),
+            None => (HashMap::new(), Some("Library is unavailable".into())),
+        };
+        let selected = initial.iter()
+            .filter(|(_, (_, count))| *count == paths.len())
+            .map(|(name, _)| name.clone()).collect();
+        let mixed = initial.iter()
+            .filter(|(_, (_, count))| *count < paths.len())
+            .map(|(name, _)| name.clone()).collect();
         let mut picker = Self {
             target,
             core,
@@ -60,10 +82,13 @@ impl TagPicker {
             nodes,
             tree: cx.new(|cx| TreeState::new(cx)),
             items: HashMap::new(),
-            selected: vec![],
+            selected,
+            initial,
+            mixed,
+            coverage_error: error.is_some(),
             input,
             _subscription: subscription,
-            error: None,
+            error,
         };
         picker.rebuild_tree(cx);
         picker
@@ -114,6 +139,7 @@ impl TagPicker {
     }
 
     fn toggle(&mut self, name: String, checked: bool, cx: &mut Context<Self>) {
+        self.mixed.remove(&name);
         if checked {
             if !self.selected.contains(&name) {
                 self.selected.push(name);
@@ -165,14 +191,20 @@ impl TagPicker {
     }
 
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_empty() {
+        if self.coverage_error {
             return;
         }
+        let additions: Vec<_> = self.selected.iter()
+            .filter(|name| self.initial.get(*name).is_none_or(|(_, count)| *count < self.paths.len()))
+            .cloned().collect();
+        let removals: Vec<_> = self.initial.iter()
+            .filter(|(name, _)| !self.selected.contains(name) && !self.mixed.contains(*name))
+            .map(|(_, (id, _))| *id).collect();
         let result = self.target.update(cx, |page, cx| {
-            page.apply_tags(&self.paths, &self.selected, cx)
+            page.apply_tag_changes(&self.paths, &additions, &removals, cx)
         });
         match result {
-            Ok(Ok(())) => window.close_dialog(cx),
+            Ok(Ok(())) => window.close_sheet(cx),
             Ok(Err(error)) => {
                 self.error = Some(error.to_string());
                 cx.notify();
@@ -193,17 +225,35 @@ impl Render for TagPicker {
             .iter()
             .any(|t| t.name.eq_ignore_ascii_case(&query));
         div()
+            .size_full()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_3()
+            .pt_2()
+            .pb_3()
             .child(
                 div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "Apply tags to {} selected file(s).",
-                        self.paths.len()
-                    )),
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_size(px(super::typography(cx).secondary as f32)).text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "{} Selected {} / {} {} Selected",
+                            self.paths.len(), if self.paths.len() == 1 { "File" } else { "Files" },
+                            self.selected.len(), if self.selected.len() == 1 { "Tag" } else { "Tags" },
+                        )))
+                    .child(div().flex().flex_shrink_0().gap_2()
+                        .child(Button::new("cancel-tag-picker")
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_sheet(cx)))
+                        .child(Button::new("apply-tag-picker")
+                            .primary()
+                            .label("Apply Tags")
+                            .disabled(self.coverage_error)
+                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))))),
             )
             .child(
                 div()
@@ -224,17 +274,20 @@ impl Render for TagPicker {
                 let target = cx.entity().downgrade();
                 let tags: HashMap<_, _> = self.tags.iter().map(|t| (t.id, t.clone())).collect();
                 let selected = self.selected.clone();
+                let mixed = self.mixed.clone();
                 div()
                     .id("available-tags")
                     .w_full()
-                    .h(px(260.))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .child(
                         tree(&self.tree, move |ix, entry, _, _, _| {
                             let key = entry.item().id.to_string();
                             let existing = key.parse::<i64>().ok().and_then(|id| tags.get(&id));
                             let name = entry.item().label.to_string();
                             let checked = selected.contains(&name);
+                            let is_mixed = mixed.contains(&name);
                             let click = target.clone();
                             let check = target.clone();
                             let toggle = target.clone();
@@ -293,6 +346,7 @@ impl Render for TagPicker {
                                                     };
                                                     checkbox
                                                         .checked(checked)
+                                                        .indeterminate(is_mixed)
                                                         .accessibility_label(name.clone())
                                                         .on_change(move |checked: &bool, _, cx| {
                                                             let _ =
@@ -315,32 +369,6 @@ impl Render for TagPicker {
             .when_some(self.error.clone(), |el, error| {
                 el.child(Alert::error("tag-picker-error", error))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(format!("{} selected", self.selected.len()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("cancel-tag-picker")
-                                    .label("Cancel")
-                                    .on_click(|_, window, cx| window.close_dialog(cx)),
-                            )
-                            .child(
-                                Button::new("apply-tag-picker")
-                                    .primary()
-                                    .label("Add tags")
-                                    .disabled(self.selected.is_empty())
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.apply(window, cx)),
-                                    ),
-                            ),
-                    ),
-            )
     }
 }
 

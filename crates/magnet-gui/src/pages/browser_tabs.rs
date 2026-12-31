@@ -95,6 +95,11 @@ impl BrowserTabs {
         self.add_page(Some(path), None, window, cx);
     }
 
+    pub(crate) fn open_bookmark(&mut self, path: String, cx: &mut Context<Self>) {
+        self.tabs[self.active].page.update(cx, |page, cx| page.open_location(Some(path), cx));
+        cx.notify();
+    }
+
     pub(crate) fn open_tag_tab(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
         self.add_page(None, None, window, cx);
         self.tabs[self.active]

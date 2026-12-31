@@ -13,38 +13,37 @@ use magnet_core::{
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 
-// The center stays fixed; shared tags and files occupy separate rings.
+// Put each link distance on a separate ring around the selected file.
 fn seeds(graph: &GraphData) -> Vec<(f32, f32)> {
-    let tags = graph.nodes.iter().filter(|n| n.node_type == "tag").count();
-    let files = graph.nodes.len().saturating_sub(tags + 1);
-    let mut tag = 0;
-    let mut file = 0;
+    let mut counts = HashMap::<u32, usize>::new();
+    for node in &graph.nodes {
+        *counts.entry(node.depth.unwrap_or(0)).or_default() += 1;
+    }
+    let max_depth = counts.keys().copied().max().unwrap_or(1).max(1);
+    let mut indices = HashMap::<u32, usize>::new();
     graph
         .nodes
         .iter()
-        .enumerate()
-        .map(|(i, node)| {
-            if i == 0 {
+        .map(|node| {
+            let depth = node.depth.unwrap_or(0);
+            if depth == 0 {
                 return (0.5, 0.5);
             }
-            let (index, count, radius) = if node.node_type == "tag" {
-                let index = tag;
-                tag += 1;
-                (index, tags, 0.25)
-            } else {
-                let index = file;
-                file += 1;
-                let similarity = (node.weight as f32 / 1000.).clamp(0., 1.);
-                (index, files, 0.43 - 0.10 * similarity)
-            };
-            let angle = std::f32::consts::TAU * index as f32 / count.max(1) as f32
+            let index = indices.entry(depth).or_default();
+            let angle = std::f32::consts::TAU * *index as f32 / counts[&depth] as f32
                 - std::f32::consts::FRAC_PI_2;
+            *index += 1;
+            let radius = 0.43 * depth as f32 / max_depth as f32;
             (0.5 + radius * angle.cos(), 0.5 + radius * angle.sin())
         })
         .collect()
 }
 
 pub(super) fn positions(graph: &GraphData) -> Vec<(f32, f32)> {
+    // Avoid running a force simulation on very large connected components.
+    if graph.nodes.len() > 256 {
+        return seeds(graph);
+    }
     use force_graph::{ForceGraph, NodeData};
     let mut simulation = <ForceGraph>::new(Default::default());
     let indices: Vec<_> = seeds(graph)
@@ -122,7 +121,7 @@ pub(super) fn render(
     let Some(graph) = graph else {
         return container.child(
             div()
-                .text_sm()
+                .text_size(px(super::typography(cx).secondary as f32))
                 .text_color(cx.theme().muted_foreground)
                 .child(error.map(str::to_owned).unwrap_or_else(|| {
                     if selection.is_some() {
@@ -158,6 +157,9 @@ pub(super) fn render(
     };
     let active = cx.theme().primary;
     let tag_color = cx.theme().muted_foreground;
+    let tag_colors: HashMap<_, _> = tags.iter()
+        .map(|tag| (tag.id, super::tag_color(tag.color.as_deref())))
+        .collect();
     let lines = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -188,7 +190,7 @@ pub(super) fn render(
         .map(|(i, node)| {
             let (x, y) = points[i];
             let label = node.label.clone();
-            let similarity = (node.node_type == "file" && node.depth == Some(2))
+            let similarity = (node.node_type == "file" && node.depth.is_some_and(|depth| depth > 0) && node.weight > 0)
                 .then_some(node.weight as f32 / 1000.);
             let path = node.id.strip_prefix("path:").map(str::to_owned);
             let tag_id = (node.node_type == "tag")
@@ -199,8 +201,7 @@ pub(super) fn render(
                 })
                 .flatten();
             let color = tag_id
-                .and_then(|id| tags.iter().find(|tag| tag.id == id))
-                .and_then(|tag| super::tag_color(tag.color.as_deref()))
+                .and_then(|id| tag_colors.get(&id).copied().flatten())
                 .unwrap_or(tag_color);
             let clickable = matches!(node.node_type.as_str(), "file" | "symlink") && path.is_some();
             let file_click_path = path.clone();
@@ -302,6 +303,8 @@ pub(super) fn render(
                         let target = target.clone();
                         let open_path = path.clone();
                         let open_target = target.clone();
+                        let default_target = target.clone();
+                        let default_path = path.clone();
                         let menu = menu.item(PopupMenuItem::new("Open in New Tab").on_click(
                             move |_, _, cx| {
                                 let _ = open_target.update(cx, |page, cx| {
@@ -309,7 +312,13 @@ pub(super) fn render(
                                 });
                             },
                         ));
-                        menu.item(
+                        menu.separator()
+                        .item(PopupMenuItem::new("Open in Default App").on_click(move |_, _, cx| {
+                            let _ = default_target.update(cx, |page, cx| {
+                                page.open_in_default_app(&default_path, cx)
+                            });
+                        }))
+                        .item(
                             PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
                                 let _ = target.update(cx, |page, cx| page.reveal_path(&path, cx));
                             }),
@@ -328,7 +337,7 @@ pub(super) fn render(
             .min_h_0()
             .overflow_hidden()
             .rounded_md()
-            .bg(cx.theme().muted)
+            .bg(cx.theme().background)
             .flex()
             .items_center()
             .justify_center()
@@ -357,7 +366,7 @@ pub(super) fn render(
             ),
     );
     if graph.nodes.len() == 1 {
-        container = container.child(div().text_sm().child("No tags or related files."));
+        container = container.child(div().text_size(px(super::typography(cx).secondary as f32)).child("No tags or related files."));
     }
     container
 }
@@ -427,11 +436,11 @@ impl Render for GraphPreview {
                         .object_fit(ObjectFit::Contain),
                 )
             })
-            .child(div().text_sm().truncate().child(self.label.clone()))
+            .child(div().text_size(px(super::typography(cx).filename as f32)).truncate().child(self.label.clone()))
             .when_some(self.similarity, |el, score| {
                 el.child(
                     div()
-                        .text_sm()
+                        .text_size(px(super::typography(cx).secondary as f32))
                         .child(format!("Similarity: {:.0}%", score * 100.)),
                 )
             })

@@ -32,7 +32,7 @@ pub(crate) fn add_tab_button(
                     }),
             )
             .item(
-                PopupMenuItem::new("Tag manager")
+                PopupMenuItem::new("Tag Manager")
                     .disabled(tags_open)
                     .on_click(move |_, window, cx| {
                         let _ = tags.update(cx, |root, cx| root.set_page(Page::Tags, window, cx));

@@ -31,6 +31,7 @@ pub struct MagnetCore {
     active_db_path: Mutex<PathBuf>,
     selected_root: Mutex<Option<PathBuf>>,
     scan_worker: ScanWorker,
+    file_operations: Mutex<()>,
     active_lease: Mutex<Option<Arc<File>>>,
     leases: Mutex<HashMap<PathBuf, Weak<File>>>,
 }
@@ -76,6 +77,9 @@ impl MagnetCore {
 
         let initial_root =
             services::settings::read_library_root_path(&paths.registry_db_path, &active_db_path)?;
+        if let Some(root) = &initial_root {
+            services::file_moves::recover(root, &active_db_path)?;
+        }
 
         let scan_worker = ScanWorker::default();
         scan_worker.wake(active_db_path.clone(), lease.clone())?;
@@ -84,6 +88,7 @@ impl MagnetCore {
             active_db_path: Mutex::new(active_db_path),
             selected_root: Mutex::new(initial_root),
             scan_worker,
+            file_operations: Mutex::new(()),
             active_lease: Mutex::new(lease),
             leases: Mutex::new(leases),
         })
@@ -111,6 +116,7 @@ impl MagnetCore {
     // --- Root & Filesystem ---
 
     pub fn set_root_directory(&self, path: &str) -> CoreResult<PathBuf> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
         if self
             .active_lease
             .lock()
@@ -165,8 +171,10 @@ impl MagnetCore {
 
     /// Queue a full scan, or return the existing active scan for this root.
     pub fn start_scan(&self) -> CoreResult<i64> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
         let root = self.require_root()?;
         let db = self.active_db_path()?;
+        services::file_moves::recover(&root, &db)?;
         let id = jobs::enqueue(&db, &root)?;
         let lease = self
             .active_lease
@@ -175,6 +183,19 @@ impl MagnetCore {
             .clone();
         self.scan_worker.wake(db, lease)?;
         Ok(id)
+    }
+
+    /// Move an indexed file within the library, preserving its ID and tags.
+    pub fn move_file(&self, library: &Path, source: &str, destination_directory: &str) -> CoreResult<()> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
+        let root = self.require_root()?;
+        let db = self.active_db_path()?;
+        if db != library {
+            return Err(CoreError::OperationBlocked("The active library changed; reopen the move dialog".into()));
+        }
+        let _lease = self.active_lease.lock().map_err(|_| CoreError::LockPoisoned("active_lease"))?.clone();
+        services::file_moves::recover(&root, &db)?;
+        services::file_moves::move_file(&root, &db, source, destination_directory)
     }
 
     /// Queue the initial scan only if this root has no scan history.
@@ -320,11 +341,12 @@ impl MagnetCore {
         jobs::pending(&conn)
     }
 
-    /// Return the file's neighborhood through directly shared tags.
+    /// Return the file's connected neighborhood at the configured link distance.
     pub fn local_graph(&self, path: &str) -> CoreResult<GraphData> {
         let root = self.require_root()?;
         let file = paths::canonical_file_in_root(&root, path)?;
-        services::graph::local_graph(&self.active_db_path()?, &root, &file)
+        let depth = self.get_settings()?.local_graph_depth;
+        services::graph::local_graph(&self.active_db_path()?, &root, &file, depth)
     }
 
     /// Analyzes a directory within the selected root.
@@ -438,6 +460,36 @@ impl MagnetCore {
         services::settings::update_settings(&db_path, next)
     }
 
+    /// Directory bookmarks are stored with the library using portable path keys.
+    pub fn directory_bookmarks(&self) -> CoreResult<Vec<PathBuf>> {
+        let root = self.require_root()?;
+        let conn = db::open_library_connection(&self.active_db_path()?)?;
+        let paths = portable::LibraryPaths::load(&conn, &root)?;
+        let keys: Vec<String> = db::read_setting(&conn, "directory_bookmarks")?
+            .and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        keys.iter().map(|key| {
+            if paths.portable && key == "." { Ok(root.clone()) } else { paths.decode(key) }
+        }).collect()
+    }
+
+    pub fn set_directory_bookmark(&self, path: &Path, bookmarked: bool) -> CoreResult<()> {
+        let root = self.require_root()?;
+        let conn = db::open_library_connection(&self.active_db_path()?)?;
+        let paths = portable::LibraryPaths::load(&conn, &root)?;
+        let mut keys: Vec<String> = db::read_setting(&conn, "directory_bookmarks")?
+            .and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+        let key = if bookmarked {
+            let path = paths::canonicalize_within_root(&root, &path.to_string_lossy())?;
+            if !path.is_dir() { return Err(CoreError::InvalidPath("Bookmark must be a directory".into())); }
+            if paths.portable && path == root { ".".to_owned() } else { paths.encode(&path)? }
+        } else if paths.portable && path == root { ".".to_owned() } else { paths.encode(path)? };
+        if bookmarked {
+            if !keys.contains(&key) { keys.push(key); }
+        } else { keys.retain(|k| k != &key); }
+        let json = serde_json::to_string(&keys).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
+        db::upsert_setting(&conn, "directory_bookmarks", &json)
+    }
+
     pub fn list_libraries(&self) -> CoreResult<Vec<Library>> {
         services::settings::list_libraries(&self.paths.registry_db_path)
     }
@@ -542,6 +594,7 @@ impl MagnetCore {
         package: portable::PortableLibrary,
         lease: Arc<File>,
     ) -> CoreResult<Library> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
         let current = self.active_db_path()?;
         let bootstrap = if current == self.paths.default_library_db_path
             && self.get_root_directory()?.is_none()
@@ -566,6 +619,7 @@ impl MagnetCore {
         root: PathBuf,
         lease: Option<Arc<File>>,
     ) -> CoreResult<()> {
+        services::file_moves::recover(&root, &db)?;
         if let Some(lease) = &lease {
             self.leases
                 .lock()
@@ -588,6 +642,7 @@ impl MagnetCore {
     }
 
     pub fn switch_library(&self, library_id: i64) -> CoreResult<Library> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
         let candidate = self
             .list_libraries()?
             .into_iter()
@@ -616,6 +671,11 @@ impl MagnetCore {
         } else {
             None
         };
+        if lease.is_some() {
+            services::file_moves::recover(&portable::files_directory(&next_db)?, &next_db)?;
+        } else if let Some(root) = services::settings::read_library_root_path(&self.paths.registry_db_path, &next_db)? {
+            services::file_moves::recover(&root, &next_db)?;
+        }
         let library = services::settings::switch_library(&self.paths.registry_db_path, library_id)?;
         let next_db = PathBuf::from(&library.db_path);
         if lease.is_some() {

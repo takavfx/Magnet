@@ -1,6 +1,6 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme, Colorize, Disableable, IconName, IndexPath, WindowExt,
+    ActiveTheme, Colorize, Disableable, IconName, IndexPath, Sizable, WindowExt,
     alert::Alert,
     button::{Button, ButtonVariants},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
@@ -23,6 +23,7 @@ use std::{
 pub struct TagsPage {
     core: Option<Arc<MagnetCore>>,
     related: Entity<super::browser::BrowserPage>,
+    _related_subscription: Option<Subscription>,
     nodes: Vec<TagTreeNode>,
     tree: Entity<TreeState>,
     _tree_subscription: Option<Subscription>,
@@ -45,6 +46,11 @@ pub struct TagsPage {
 }
 
 impl TagsPage {
+    pub(crate) fn menu_history(&mut self, undo: bool, cx: &mut Context<Self>) {
+        if (undo && self.can_undo) || (!undo && self.can_redo) {
+            self.action(if undo { "undo" } else { "redo" }, cx);
+        }
+    }
     pub(crate) fn render_related(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.selected.is_some() {
             return self.related.clone().into_any_element();
@@ -53,6 +59,7 @@ impl TagsPage {
         let links: usize = self.nodes.iter().map(|node| node.tag.file_link_count as usize).sum();
         let mut popular: Vec<_> = self.nodes.iter().filter(|node| node.tag.file_link_count > 0).collect();
         popular.sort_by_key(|node| std::cmp::Reverse(node.tag.file_link_count));
+        let max_usage = popular.first().map_or(1, |node| node.tag.file_link_count);
         div()
             .id("tag-library-overview")
             .size_full()
@@ -61,19 +68,33 @@ impl TagsPage {
             .flex()
             .flex_col()
             .gap_3()
-            .child(Label::new("Tag overview"))
+            .child(super::section_label("Tag overview"))
             .child(format!("{} tags · {} unused · {} file links", self.nodes.len(), unused, links))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Select a tag to browse its files."))
+            .child(div().text_size(px(super::typography(cx).secondary as f32)).text_color(cx.theme().muted_foreground).child("Select a tag to browse its files."))
             .child(Separator::horizontal())
-            .child(Label::new("Most used"))
-            .children(popular.into_iter().take(20).map(|node| {
-                let id = node.tag.id;
-                div().id(("popular-tag", id as u64)).flex().items_center().gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |page, _, window, cx| page.select(id, window, cx)))
-                    .child(super::tag_chip(&node.tag.name, node.tag.color.as_deref()))
-                    .child(format!("{} files", node.tag.file_link_count))
-            }))
+            .child(super::section_label("Most used"))
+            .child(
+                div().flex().flex_wrap().items_center().gap_1()
+                    .children(popular.into_iter().map(|node| {
+                        let id = node.tag.id;
+                        // Logarithmic scaling keeps differences visible when a few
+                        // tags account for most of the linked files.
+                        let usage = (node.tag.file_link_count as f32).ln_1p()
+                            / (max_usage as f32).ln_1p();
+                        let level = (usage * 4.).round().clamp(0., 4.) as usize;
+                        let scale = [1.0, 1.15, 1.3, 1.45, 1.6][level];
+                        div().mr_3().child(Button::new(("popular-tag", id as u64))
+                            .ghost().compact().small().h_auto().p_0()
+                            .accessibility_label(format!("{} · {} files", node.tag.name, node.tag.file_link_count))
+                            .tooltip(format!("{} linked files", node.tag.file_link_count))
+                            .child(
+                                div().flex().items_center().gap_0p5()
+                                    .child(super::scaled_tag_chip(&node.tag.name, node.tag.color.as_deref(), scale))
+                                    .child(super::tag_tree_count(node.tag.file_link_count, cx.theme().muted_foreground, cx)),
+                            )
+                            .on_click(cx.listener(move |page, _, window, cx| page.select(id, window, cx))))
+                    })),
+            )
             .into_any_element()
     }
 
@@ -103,7 +124,7 @@ impl TagsPage {
                     ))
                     .child(tag_editor(self, cx.entity().downgrade(), node.tag.id))
                     .child(Separator::horizontal())
-                    .child(Label::new("Variants"))
+                    .child(super::section_label("Variants"))
                     .when(!node.has_children, |el| el.child("No child tags"))
                     .children(
                         self.nodes
@@ -139,6 +160,7 @@ impl TagsPage {
             });
         let mut page = Self {
             related: cx.new(|cx| super::browser::BrowserPage::new_related(core.clone(), window, cx)),
+            _related_subscription: None,
             core,
             nodes: vec![],
             tree: cx.new(|cx| TreeState::new(cx)),
@@ -160,6 +182,15 @@ impl TagsPage {
             drag_scroll_speed: 0.,
             drag_scroll_running: false,
         };
+        page._related_subscription = Some(cx.subscribe(
+            &page.related,
+            |this, _, _: &super::browser::RelatedFiltersCleared, cx| {
+                this.selected = None;
+                this.parent = None;
+                this.tree.update(cx, |tree, cx| tree.set_selected_item(None, cx));
+                cx.notify();
+            },
+        ));
         page._filter_subscription = Some(cx.subscribe(&page.filter, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
@@ -942,6 +973,9 @@ impl Render for TagsPage {
             .iter()
             .map(|n| (n.tag.id, n.tag.color.clone()))
             .collect();
+        let counts: HashMap<_, _> = self.nodes.iter()
+            .map(|n| (n.tag.id, n.tag.file_link_count)).collect();
+        let count_color = cx.theme().muted_foreground;
         let drag_target = target.clone();
         let root_target = target.clone();
         div()
@@ -1011,7 +1045,7 @@ impl Render for TagsPage {
                                 .update(cx, |page, cx| page.move_tag(drag.id, None, window, cx));
                         })
                         .child(
-                            tree(&self.tree, move |ix, entry, selected, _, _| {
+                            tree(&self.tree, move |ix, entry, selected, _, cx| {
                                 let id: i64 = entry.item().id.parse().unwrap();
                                 let name = entry.item().label.to_string();
                                 let color = colors.get(&id).and_then(|c| c.as_deref());
@@ -1022,7 +1056,7 @@ impl Render for TagsPage {
                                 ListItem::new(ix)
                                     .selected(selected)
                                     .justify_start()
-                                    .h(super::TAG_TREE_ROW_HEIGHT)
+                                    .min_h(super::TAG_TREE_ROW_HEIGHT)
                                     .py_0()
                                     .pl(px(8. + 16. * entry.depth() as f32))
                                     .on_click(move |_, window, cx| {
@@ -1065,6 +1099,11 @@ impl Render for TagsPage {
                                                         page.toggle_branch(id, cx)
                                                     });
                                                 },
+                                            ))
+                                            .child(super::tag_tree_count(
+                                                counts.get(&id).copied().unwrap_or(0),
+                                                count_color,
+                                                cx,
                                             ))
                                             .test_support(),
                                     )

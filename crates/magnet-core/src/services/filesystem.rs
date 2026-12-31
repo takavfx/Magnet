@@ -128,6 +128,18 @@ pub fn search_index_excluding(
     } else {
         filter_tagged_paths(&conn, &excluded_ids, TagFilterMode::Or)?
     };
+    // Excluding tags alone should preserve the normal directory listing,
+    // including folders and files that have not been indexed yet.
+    if ids.is_empty() && !excluded_ids.is_empty() {
+        let mut entries = browse_directory(root, db_path, path, search, &[], filter_mode)?;
+        entries.retain(|entry| {
+            matches!(entry.kind, FileKind::Directory)
+                || paths
+                    .encode(Path::new(&entry.path))
+                    .is_ok_and(|key| !excluded.contains(&key))
+        });
+        return Ok(entries);
+    }
     let mut stmt = conn.prepare(
         "SELECT f.path, f.name, f.size, f.mtime FROM files f
          LEFT JOIN file_sync_state s ON s.file_id = f.id

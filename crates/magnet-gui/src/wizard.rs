@@ -200,10 +200,10 @@ impl Render for LibraryWizard {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_lg().child(if naming { "Name your library" } else { "Choose a parent folder" }))
+                                .child(div().text_size(px(crate::pages::typography(cx).title as f32)).child(if naming { "Name your library" } else { "Choose a parent folder" }))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(crate::pages::typography(cx).secondary as f32))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(if naming { "Magnet will create a new folder using this name." } else { match self.mode {
                                             WizardMode::Initial => "Create a portable library or open one from another Mac.",
@@ -218,7 +218,7 @@ impl Render for LibraryWizard {
                                 .gap_1()
                                 .child(Label::new("Library name"))
                                 .child(Input::new(&self.name)),
-                        ).child(div().text_sm().text_color(cx.theme().muted_foreground)
+                        ).child(div().text_size(px(crate::pages::typography(cx).secondary as f32)).text_color(cx.theme().muted_foreground)
                             .child(self.parent.as_ref().unwrap().display().to_string())))
                         .when(!naming, |el| el.child(
                             div()
@@ -249,7 +249,7 @@ impl Render for LibraryWizard {
                                 )
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(crate::pages::typography(cx).secondary as f32))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("A new library folder will be created inside this folder."),
                                 ),
@@ -261,10 +261,10 @@ impl Render for LibraryWizard {
                                 .flex()
                                 .flex_col()
                                 .gap_1()
-                                .child(div().text_lg().child("Review library details"))
+                                .child(div().text_size(px(crate::pages::typography(cx).title as f32)).child("Review library details"))
                                 .child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(crate::pages::typography(cx).secondary as f32))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(
                                             "Confirm the settings before creating your library.",

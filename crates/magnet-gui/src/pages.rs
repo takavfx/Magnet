@@ -5,9 +5,60 @@ mod graph_layout;
 mod graph_settings;
 mod local_graph;
 mod missing_files;
+mod move_files;
 pub mod settings;
 mod tag_picker;
 pub mod tags;
+
+#[derive(Default)]
+struct Typography(magnet_core::models::settings::TypographySettings);
+impl gpui_kit::gpui::Global for Typography {}
+
+pub(crate) struct LocalGraphDepth(u32);
+impl gpui_kit::gpui::Global for LocalGraphDepth {}
+
+pub(crate) fn local_graph_depth(cx: &gpui_kit::gpui::App) -> u32 {
+    cx.try_global::<LocalGraphDepth>().map_or(2, |depth| depth.0)
+}
+
+pub(crate) fn set_local_graph_depth(depth: u32, cx: &mut gpui_kit::gpui::App) {
+    let depth = if depth == 0 { 3 } else { depth.min(3) };
+    if local_graph_depth(cx) != depth {
+        cx.set_global(LocalGraphDepth(depth));
+    }
+}
+
+pub(crate) fn typography(cx: &gpui_kit::gpui::App) -> magnet_core::models::settings::TypographySettings {
+    cx.try_global::<Typography>().map(|t| t.0.clone()).unwrap_or_default()
+}
+
+pub(crate) fn set_typography(value: &magnet_core::models::settings::TypographySettings, cx: &mut gpui_kit::gpui::App) {
+    if typography(cx) != *value {
+        cx.set_global(Typography(value.clone()));
+    }
+}
+
+#[derive(gpui_kit::gpui::IntoElement)]
+pub(crate) struct SectionLabel {
+    name: &'static str,
+    tag: bool,
+}
+
+pub(crate) fn section_label(name: &'static str) -> SectionLabel {
+    SectionLabel { name, tag: false }
+}
+
+pub(crate) fn tag_section_label(name: &'static str) -> SectionLabel {
+    SectionLabel { name, tag: true }
+}
+
+impl gpui_kit::gpui::RenderOnce for SectionLabel {
+    fn render(self, _: &mut gpui_kit::gpui::Window, cx: &mut gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {
+        use gpui_kit::{component::label::Label, gpui::{Styled as _, px}};
+        let sizes = typography(cx);
+        Label::new(self.name).text_size(px(if self.tag { sizes.tag } else { sizes.heading } as f32))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Page {
@@ -134,21 +185,72 @@ pub(crate) fn toolbar_frame(
 }
 
 /// Render library tags consistently with the Kit's Tag component.
-pub(crate) fn tag_chip(name: &str, color: Option<&str>) -> gpui_kit::component::tag::Tag {
+#[derive(gpui_kit::gpui::IntoElement)]
+pub(crate) struct TagChip {
+    name: String,
+    color: Option<String>,
+    scale: f32,
+    outline: bool,
+    subdued: bool,
+    children: Vec<gpui_kit::gpui::AnyElement>,
+}
+
+impl gpui_kit::gpui::ParentElement for TagChip {
+    fn extend(&mut self, elements: impl IntoIterator<Item = gpui_kit::gpui::AnyElement>) {
+        self.children.extend(elements);
+    }
+}
+
+impl TagChip {
+    pub(crate) fn outline(mut self) -> Self {
+        self.outline = true;
+        self
+    }
+
+    pub(crate) fn subdued(mut self) -> Self {
+        self.subdued = true;
+        self
+    }
+}
+
+pub(crate) fn tag_chip(name: &str, color: Option<&str>) -> TagChip {
+    scaled_tag_chip(name, color, 1.)
+}
+
+pub(crate) fn scaled_tag_chip(
+    name: &str,
+    color: Option<&str>,
+    scale: f32,
+) -> TagChip {
+    TagChip { name: name.into(), color: color.map(str::to_owned), scale, outline: false, subdued: false, children: Vec::new() }
+}
+
+impl gpui_kit::gpui::RenderOnce for TagChip {
+    fn render(self, _: &mut gpui_kit::gpui::Window, cx: &mut gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {
     use gpui_kit::component::{Sizable as _, tag::Tag};
     use gpui_kit::gpui::{Hsla, ParentElement as _, Styled as _, px};
-
-    let tag = if let Some(color) = tag_color(color) {
-        Tag::custom(Hsla { a: 0.16, ..color }, color, Hsla { a: 0.45, ..color })
+    let tag = if let Some(color) = tag_color(self.color.as_deref()) {
+        if self.subdued {
+            Tag::custom(
+                Hsla { a: 0.08, ..color },
+                Hsla { a: 0.80, ..color },
+                Hsla { a: 0.30, ..color },
+            )
+        } else {
+            Tag::custom(Hsla { a: 0.16, ..color }, color, Hsla { a: 0.45, ..color })
+        }
     } else {
         Tag::secondary().outline()
     };
+    let tag = if self.outline { tag.outline() } else { tag };
     tag.small()
-        .text_size(px(12.))
+        .text_size(px(typography(cx).tag as f32 * self.scale))
         .rounded(px(4.))
-        .px(px(6.))
-        .py(px(1.))
-        .child(name.to_owned())
+        .px(px(6. * self.scale))
+        .py(px(1. * self.scale))
+        .child(self.name)
+        .children(self.children)
+    }
 }
 
 pub(crate) const TAG_TREE_ROW_HEIGHT: gpui_kit::gpui::Pixels = gpui_kit::gpui::px(24.);
@@ -199,4 +301,13 @@ pub(crate) fn tag_tree_label(
         })
         .child(icon)
         .when(!icons_only, |row| row.child(tag_chip(name, color)))
+}
+
+pub(crate) fn tag_tree_count(count: i64, color: gpui_kit::gpui::Hsla, cx: &gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {
+    use gpui_kit::gpui::*;
+    div()
+        .flex_shrink_0()
+        .text_size(px(typography(cx).tag as f32))
+        .text_color(color)
+        .child(count.to_string())
 }

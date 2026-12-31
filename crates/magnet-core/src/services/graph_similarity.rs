@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 pub(super) struct SimilarityIndex {
     pub files: HashMap<String, Vec<i64>>,
     pub names: HashMap<i64, String>,
-    postings: HashMap<i64, Vec<String>>,
+    pub(super) postings: HashMap<i64, Vec<String>>,
     weights: HashMap<i64, f64>,
 }
 

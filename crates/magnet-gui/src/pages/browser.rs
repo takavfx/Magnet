@@ -2,7 +2,7 @@ use crate::pages::control;
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, Selectable, Sizable, WindowExt,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable, WindowExt,
     alert::Alert,
     button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
@@ -149,6 +149,11 @@ pub struct BrowserPage {
     graph_loading: bool,
     graph_focus: Option<String>,
     graph_generation: u64,
+    graph_monitor: Option<(PathBuf, magnet_core::services::graph::GraphChangeMonitor)>,
+    _depth_subscription: Subscription,
+    depth_slider: Entity<SliderState>,
+    _depth_slider_subscription: Subscription,
+    _bookmarks_subscription: Subscription,
     local_click_generation: u64,
     graph_error: Option<String>,
     loading: bool,
@@ -161,6 +166,42 @@ pub struct BrowserPage {
 }
 
 pub(super) struct OpenFileInTab(pub String);
+#[derive(Clone)]
+struct DragLibraryTag {
+    id: i64,
+    name: String,
+    color: Option<String>,
+    db: PathBuf,
+}
+
+impl Render for DragLibraryTag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        super::tag_chip(&self.name, self.color.as_deref())
+    }
+}
+
+#[derive(Clone)]
+struct DragFiles {
+    paths: Vec<String>,
+    label: String,
+    db: PathBuf,
+}
+
+struct DragFilesPreview {
+    label: String,
+    cursor_offset: Point<Pixels>,
+}
+
+impl Render for DragFilesPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // GPUI anchors the drag view to the source's origin. Offset the badge
+        // by the original grab position so it follows the cursor.
+        div().ml(self.cursor_offset.x + px(8.)).mt(self.cursor_offset.y + px(12.))
+            .px_2().py_1().rounded_md().bg(cx.theme().secondary)
+            .child(self.label.clone())
+    }
+}
+pub(super) struct RelatedFiltersCleared;
 pub(super) struct LocalGraphFilter {
     pub id: i64,
     pub exclude: bool,
@@ -168,8 +209,131 @@ pub(super) struct LocalGraphFilter {
 
 impl EventEmitter<OpenFileInTab> for BrowserPage {}
 impl EventEmitter<LocalGraphFilter> for BrowserPage {}
+impl EventEmitter<RelatedFiltersCleared> for BrowserPage {}
 
 impl BrowserPage {
+    fn drag_files(&self, path: &str) -> Option<DragFiles> {
+        let db = self.last_db.clone()?;
+        let paths = if self.selected.iter().any(|selected| selected == path) {
+            self.selected_files()
+        } else {
+            vec![path.to_owned()]
+        };
+        let label = if paths.len() > 1 {
+            format!("{} files", paths.len())
+        } else {
+            Path::new(path).file_name()?.to_string_lossy().into_owned()
+        };
+        Some(DragFiles { paths, label, db })
+    }
+
+    fn apply_dropped_tag(
+        &mut self,
+        tag: &DragLibraryTag,
+        paths: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() || self.core.as_ref().and_then(|core| core.active_db_path().ok()).as_ref() != Some(&tag.db) {
+            return;
+        }
+        let Some(name) = self.tags.iter().find(|existing| existing.id == tag.id).map(|tag| tag.name.clone()) else {
+            return;
+        };
+        match self.apply_tags(paths, &[name], cx) {
+            Ok(()) => {
+                let main = window.window_handle();
+                cx.defer(move |cx| {
+                    crate::app::update_app(main, cx, |root, _, cx| root.tags_changed(cx));
+                });
+            }
+            Err(error) => {
+                self.error = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+    pub(crate) fn menu_state(&self, state: &mut crate::menu::State) {
+        state.view = Some(self.view);
+        state.can_back = !self.back.is_empty();
+        state.can_forward = !self.forward.is_empty();
+        state.can_up = self.current.is_some();
+        let (library, scanning) = self.scan_controls();
+        state.has_library = library;
+        state.scanning = scanning;
+    }
+
+    pub(crate) fn menu_action(
+        &mut self,
+        command: crate::menu::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::menu::Command as C;
+        match command {
+            C::Back => self.history(true, cx),
+            C::Forward => self.history(false, cx),
+            C::Parent => self.up(cx),
+            C::GoToFolder => self.begin_path_edit(window, cx),
+            C::Refresh => self.refresh(cx),
+            C::ScanLibrary if self.scan_controls() == (true, false) => self.start_scan(cx),
+            C::Icons | C::List | C::Gallery => {
+                self.view = match command {
+                    C::Icons => BrowserView::Icons,
+                    C::List => BrowserView::List,
+                    _ => BrowserView::Gallery,
+                };
+                if self.view == BrowserView::Gallery {
+                    self.scroll_gallery_to_selection();
+                }
+                cx.notify();
+            }
+            C::SelectAll => {
+                self.selected = self.entries.iter().map(|entry| entry.path.clone()).collect();
+                self.selection_anchor = self.selected.first().cloned();
+                self.keyboard_cursor = self.selected.last().cloned();
+                self.update_detail(cx);
+            }
+            C::OpenFolder if self.last_root.is_some() => {
+                let receiver = cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Open folder".into()),
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = receiver.await;
+                    let _ = this.update(cx, |this, cx| {
+                        match result {
+                            Ok(Ok(Some(paths))) => {
+                                if let (Some(root), Some(path)) = (&this.last_root, paths.first()) {
+                                    match magnet_core::paths::canonicalize_within_root(root, &path.to_string_lossy()) {
+                                        Ok(path) => {
+                                            let next = (path != *root).then(|| path.to_string_lossy().into_owned());
+                                            this.navigate(next, cx);
+                                        }
+                                        Err(error) => this.error = Some(error.to_string()),
+                                    }
+                                }
+                            }
+                            Ok(Err(error)) => this.error = Some(error.to_string()),
+                            Err(error) => this.error = Some(error.to_string()),
+                            _ => {}
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn open_in_default_app(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(core) = &self.core {
+            self.error = core.open_in_default_app(path).err().map(|e| e.to_string());
+            cx.notify();
+        }
+    }
+
     pub(crate) fn filter_width(&self) -> f32 {
         self.filter_split.width()
     }
@@ -262,6 +426,17 @@ impl BrowserPage {
     pub(crate) fn clear_tag_filter(&mut self, id: i64, cx: &mut Context<Self>) {
         self.filter.retain(|tag| *tag != id);
         self.excluded_tags.retain(|tag| *tag != id);
+        if self.related_only && self.filter.is_empty() && self.excluded_tags.is_empty() {
+            cx.emit(RelatedFiltersCleared);
+        }
+        self.refresh(cx);
+    }
+    fn clear_all_tag_filters(&mut self, cx: &mut Context<Self>) {
+        self.filter.clear();
+        self.excluded_tags.clear();
+        if self.related_only {
+            cx.emit(RelatedFiltersCleared);
+        }
         self.refresh(cx);
     }
     pub(crate) fn select_sidebar_tag(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -286,6 +461,13 @@ impl BrowserPage {
         let menu_target = target.clone();
         let core = self.core.clone();
         let nodes = self.tag_tree.clone();
+        let drag_tag = self.last_db.clone().map(|db| DragLibraryTag {
+            id,
+            name: node.tag.name.clone(),
+            color: node.tag.color.clone(),
+            db,
+        });
+        let drop_tag = drag_tag.clone();
         div()
             .id(("sidebar-tag-row", id as u64))
             .role(Role::Button)
@@ -293,7 +475,9 @@ impl BrowserPage {
             .test_support()
             .flex()
             .items_center()
-            .h(super::TAG_TREE_ROW_HEIGHT)
+            .gap_1()
+            .min_h(super::TAG_TREE_ROW_HEIGHT)
+            .py(px(3.))
             .rounded_md()
             .cursor_pointer()
             .pl(px(8. + 16. * node.depth as f32))
@@ -317,6 +501,19 @@ impl BrowserPage {
                     });
                 },
             ))
+            .child(super::tag_tree_count(node.tag.file_link_count, cx.theme().muted_foreground, cx))
+            .when_some(drag_tag, |row, tag| {
+                row.on_drag(tag, |tag, _, _, cx| cx.new(|_| tag.clone()))
+            })
+            .when_some(drop_tag, |row, tag| {
+                row.drag_over::<DragFiles>(|style, _, _, cx| style.bg(cx.theme().sidebar_accent))
+                    .on_drop(cx.listener(move |page, files: &DragFiles, window, cx| {
+                        cx.stop_propagation();
+                        if files.db == tag.db {
+                            page.apply_dropped_tag(&tag, &files.paths, window, cx);
+                        }
+                    }))
+            })
             .on_click(cx.listener(move |page, _, _, cx| page.select_sidebar_tag(id, cx)))
             .context_menu(move |menu, _, _| {
                 let include = menu_target.clone();
@@ -396,13 +593,15 @@ impl BrowserPage {
                     .justify_between()
                     .px_2()
                     .h_8()
-                    .child(Label::new("Tag filters"))
+                    .child(super::tag_section_label("Tag Filters"))
                     .child(
                         Button::new("clear-browser-tag-filters")
                             .ghost()
                             .compact()
                             .xsmall()
-                            .label("Clear")
+                            .icon(Icon::default().path("icons/filter-clear.svg"))
+                            .accessibility_label("Clear tag filters")
+                            .tooltip("Clear tag filters")
                             .disabled(self.filter.is_empty() && self.excluded_tags.is_empty())
                             .on_click(cx.listener(|page, _, _, cx| {
                                 page.filter.clear();
@@ -517,6 +716,53 @@ impl BrowserPage {
     pub(crate) fn open_location(&mut self, location: Option<String>, cx: &mut Context<Self>) {
         self.navigate(location, cx);
     }
+    fn set_bookmark(&mut self, path: &Path, value: bool, cx: &mut Context<Self>) {
+        if let Some(core) = &self.core {
+            self.error = crate::bookmarks::set(core, path, value, cx).err().map(|e| e.to_string());
+            cx.notify();
+        }
+    }
+
+    fn open_move_files(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(core) = self.core.clone() else { return };
+        let Some(files) = self.drag_files(path).map(|files| files.paths) else { return };
+        let target = cx.entity().downgrade();
+        let picker = match super::move_files::MoveFiles::new(target, &core, files) {
+            Ok(picker) => cx.new(|_| picker),
+            Err(error) => {
+                self.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        window.open_sheet(cx, move |sheet, _, _| sheet.title("Move Files").size(px(440.)).child(picker.clone()));
+    }
+
+    pub(super) fn move_files_to(
+        &mut self, library: PathBuf, files: Vec<String>, directory: PathBuf, cx: &mut Context<Self>,
+    ) {
+        let Some(core) = self.core.clone() else { return };
+        let task = cx.background_executor().spawn(async move {
+            let destination = directory.to_string_lossy().into_owned();
+            let mut moved = 0;
+            for file in files {
+                if Path::new(&file).parent() == Some(directory.as_path()) { continue; }
+                if let Err(error) = core.move_file(&library, &file, &destination) {
+                    return Err(format!("Moved {moved} file(s). Could not move {}: {error}", file));
+                }
+                moved += 1;
+            }
+            Ok(())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |page, cx| {
+                page.refresh(cx);
+                page.error = result.err();
+                cx.notify();
+            });
+        }).detach();
+    }
     pub(super) fn request_file_tab(&mut self, path: String, cx: &mut Context<Self>) {
         cx.emit(OpenFileInTab(path));
     }
@@ -573,6 +819,17 @@ impl BrowserPage {
             .unwrap_or(BrowserView::List);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
         let thumbnail_slider = cx.new(|_| SliderState::new().min(48.).max(256.).step(4.).default_value(68.));
+        let initial_depth = super::local_graph_depth(cx);
+        let depth_slider = cx.new(|_| SliderState::new().min(1.).max(3.).step(1.)
+            .default_value(initial_depth as f32));
+        let depth_slider_subscription = cx.subscribe(&depth_slider, |page: &mut Self, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(value) = event {
+                let depth = (value.end().round() as u32).clamp(1, 3);
+                if depth != super::local_graph_depth(cx) {
+                    page.set_local_graph_depth(depth, cx);
+                }
+            }
+        });
         let thumbnail_subscription = cx.subscribe(&thumbnail_slider, |page: &mut Self, _, event: &SliderEvent, cx| {
             if let SliderEvent::Change(value) = event {
                 page.thumbnail_size = value.end();
@@ -611,6 +868,13 @@ impl BrowserPage {
                 _ => {}
             },
         );
+        let depth_subscription = cx.observe_global::<super::LocalGraphDepth>(|page: &mut Self, cx| {
+            page.graph_generation += 1;
+            page.graph_loading = false;
+            page.reload_local_graph(cx);
+            cx.notify();
+        });
+        let bookmarks_subscription = crate::bookmarks::observe(cx, |_: &mut Self, cx| cx.notify());
         let mut page = Self {
             core,
             inspector_only,
@@ -669,6 +933,11 @@ impl BrowserPage {
             graph_loading: false,
             graph_focus: None,
             graph_generation: 0,
+            graph_monitor: None,
+            _depth_subscription: depth_subscription,
+            depth_slider,
+            _depth_slider_subscription: depth_slider_subscription,
+            _bookmarks_subscription: bookmarks_subscription,
             local_click_generation: 0,
             graph_error: None,
             loading: false,
@@ -699,7 +968,7 @@ impl BrowserPage {
                         }
                         if tick % 2 == 0 {
                             this.poll_scan(cx);
-                            this.reload_local_graph(cx);
+                            this.poll_local_graph(cx);
                         }
                     })
                     .is_err()
@@ -1478,6 +1747,23 @@ impl BrowserPage {
         cx.notify();
     }
 
+    fn set_local_graph_depth(&mut self, depth: u32, cx: &mut Context<Self>) {
+        let Some(core) = &self.core else { return };
+        let result = (|| {
+            let mut settings = core.get_settings()?;
+            settings.local_graph_depth = depth;
+            core.update_settings(&settings)
+        })();
+        match result {
+            Ok(_) => {
+                super::set_local_graph_depth(depth, cx);
+                self.graph_error = None;
+            }
+            Err(error) => self.graph_error = Some(error.to_string()),
+        }
+        cx.notify();
+    }
+
     pub(super) fn local_graph_file_click(
         &mut self,
         path: String,
@@ -1506,6 +1792,24 @@ impl BrowserPage {
                 });
             })
             .detach();
+        }
+    }
+
+    fn poll_local_graph(&mut self, cx: &mut Context<Self>) {
+        if self.graph_focus.is_none() {
+            return;
+        }
+        let Some(path) = self.core.as_ref().and_then(|core| core.active_db_path().ok()) else { return };
+        let changed = match &mut self.graph_monitor {
+            Some((current, monitor)) if *current == path => monitor.changed().unwrap_or(false),
+            _ => {
+                self.graph_monitor = magnet_core::services::graph::GraphChangeMonitor::open(&path)
+                    .ok().map(|monitor| (path, monitor));
+                true
+            }
+        };
+        if changed {
+            self.reload_local_graph(cx);
         }
     }
 
@@ -1551,6 +1855,9 @@ impl BrowserPage {
     }
 
     fn open_tag_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_sheet(cx) {
+            return;
+        }
         let paths = self.selected_files();
         if paths.is_empty() {
             return;
@@ -1575,14 +1882,14 @@ impl BrowserPage {
         let picker = cx.new(|cx| {
             super::tag_picker::TagPicker::new(target, self.core.clone(), paths, tags, window, cx)
         });
-        window.open_dialog(cx, move |dialog, _, _| {
-            dialog
-                .title("Add tags")
-                .centered()
-                .width(px(440.))
-                .overlay_closable(false)
+        let search_focus = picker.read(cx).search_focus(cx);
+        window.open_sheet(cx, move |sheet, _, _| {
+            sheet
+                .title("Apply Tags")
+                .size(px(440.))
                 .child(picker.clone())
         });
+        window.focus(&search_focus, cx);
     }
 
     pub(super) fn apply_tags(
@@ -1602,6 +1909,37 @@ impl BrowserPage {
         self.error = None;
         self.update_detail(cx);
         Ok(())
+    }
+
+    pub(super) fn apply_tag_changes(
+        &mut self,
+        paths: &[String],
+        additions: &[String],
+        removals: &[i64],
+        cx: &mut Context<Self>,
+    ) -> magnet_core::error::CoreResult<()> {
+        let Some(core) = self.core.clone() else {
+            return Err(magnet_core::error::CoreError::OperationBlocked(
+                "Library is unavailable".into(),
+            ));
+        };
+        let result = (|| {
+            if !additions.is_empty() {
+                core.add_tags_to_files(paths, additions)?;
+            }
+            for id in removals {
+                core.remove_tag_from_files(paths, *id)?;
+            }
+            Ok(())
+        })();
+        // Refresh even if a later change failed after an earlier one succeeded.
+        if let Ok(tree) = core.build_tag_tree() {
+            self.tags = tree.iter().map(|node| node.tag.clone()).collect();
+            self.tag_tree = tree;
+        }
+        self.update_detail(cx);
+        self.error = result.as_ref().err().map(|error: &magnet_core::error::CoreError| error.to_string());
+        result
     }
 
     pub(super) fn reveal_path(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -1861,6 +2199,32 @@ impl BrowserPage {
     }
 }
 
+fn local_graph_options(slider: Entity<SliderState>) -> impl IntoElement {
+    use gpui_kit::component::tooltip::Tooltip;
+    let sync_slider = slider.clone();
+    div().flex().justify_end().child(
+        Popover::new("local-graph-options")
+            .trigger(Button::new("local-graph-options-button").ghost().icon(IconName::Settings)
+                .accessibility_label("Local Graph options").tooltip("Local Graph options"))
+            .on_open_change(move |open, window, cx| {
+                if *open {
+                    let depth = super::local_graph_depth(cx);
+                    sync_slider.update(cx, |slider, cx| slider.set_value(depth as f32, window, cx));
+                }
+            })
+            .content(move |_, _, _| {
+                div().w(px(220.)).p_3().flex().flex_col().gap_2()
+                    .child(div().id("link-depth-help")
+                        .tooltip(|window, cx| Tooltip::new(
+                            "Maximum number of links from the selected file."
+                        ).build(window, cx))
+                        .child(Label::new("Link Depth")))
+                    .child(Slider::new(&slider).accessibility_label("Link Depth"))
+                    .child(div().flex().justify_between().text_xs().child("1").child("2").child("3"))
+            }),
+    )
+}
+
 fn is_image(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -1903,7 +2267,7 @@ impl BrowserPage {
                     .map(|(index, entry)| {
                         let path = entry.path.clone();
                         let directory = entry.kind == FileKind::Directory;
-                        div()
+                        let row = div()
                             .id(("gallery-selected", index))
                             .w(px(152.))
                             .flex_shrink_0()
@@ -1939,14 +2303,34 @@ impl BrowserPage {
                                 div()
                                     .w_full()
                                     .truncate()
-                                    .text_sm()
+                                    .text_size(px(super::typography(cx).filename as f32))
                                     .child(entry.name.clone()),
                             )
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            .on_click(cx.listener({
+                                let path = path.clone();
+                                move |this, event: &ClickEvent, window, cx| {
                                 window.focus(&this.file_focus, cx);
                                 this.select(path.clone(), event.modifiers(), cx);
+                                }
+                            }));
+                        if directory {
+                            row
+                        } else {
+                            let drop_path = path.clone();
+                            row.when_some(self.drag_files(&path), |row, files| {
+                                row.on_drag(files, |files, cursor_offset, _, cx| {
+                                    cx.new(|_| DragFilesPreview { label: files.label.clone(), cursor_offset })
+                                })
+                            })
+                            .drag_over::<DragLibraryTag>(|style, _, _, cx| style.bg(cx.theme().accent))
+                            .on_drop(cx.listener(move |page, tag: &DragLibraryTag, window, cx| {
+                                cx.stop_propagation();
+                                if let Some(files) = page.drag_files(&drop_path) {
+                                    page.apply_dropped_tag(tag, &files.paths, window, cx);
+                                }
                             }))
+                        }
                     }),
             )
     }
@@ -1959,6 +2343,8 @@ impl BrowserPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let path = entry.path.clone();
+        let click_path = path.clone();
+        let drop_path = path.clone();
         let menu_path = path.clone();
         let page = cx.entity().downgrade();
         let dir = entry.kind == FileKind::Directory;
@@ -1977,13 +2363,13 @@ impl BrowserPage {
                 let modifiers = event.modifiers();
                 if event.click_count() == 2 && !modifiers.modified() {
                     if dir {
-                        this.navigate(Some(path.clone()), cx);
+                        this.navigate(Some(click_path.clone()), cx);
                     } else if let Some(core) = &this.core {
-                        this.error = core.open_in_default_app(&path).err().map(|e| e.to_string());
+                        this.error = core.open_in_default_app(&click_path).err().map(|e| e.to_string());
                         cx.notify();
                     }
                 } else {
-                    this.select(path.clone(), modifiers, cx);
+                    this.select(click_path.clone(), modifiers, cx);
                 }
             }))
             .when(selected, |el| el.bg(cx.theme().secondary).rounded_md());
@@ -2010,7 +2396,7 @@ impl BrowserPage {
                     div()
                         .w_full()
                         .px_1()
-                        .text_sm()
+                        .text_size(px(super::typography(cx).filename as f32))
                         .truncate()
                         .child(entry.name.clone()),
                 )
@@ -2034,6 +2420,7 @@ impl BrowserPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
+                            .text_size(px(super::typography(cx).filename as f32))
                                 .truncate()
                                 .child(entry.name.clone()),
                         ),
@@ -2041,14 +2428,14 @@ impl BrowserPage {
                 .child(
                     div()
                         .w(px(90.))
-                        .text_sm()
+                        .text_size(px(super::typography(cx).secondary as f32))
                         .text_color(cx.theme().muted_foreground)
                         .child(size_label(entry.size)),
                 )
                 .child(
                     div()
                         .w(px(90.))
-                        .text_sm()
+                        .text_size(px(super::typography(cx).secondary as f32))
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             entry
@@ -2060,22 +2447,60 @@ impl BrowserPage {
                         ),
                 )
         };
-        row.context_menu(move |menu, _, _| {
+        let row = if dir {
+            row
+        } else {
+            row.when_some(self.drag_files(&path), |row, files| {
+                row.on_drag(files, |files, cursor_offset, _, cx| {
+                    cx.new(|_| DragFilesPreview { label: files.label.clone(), cursor_offset })
+                })
+            })
+            .drag_over::<DragLibraryTag>(|style, _, _, cx| style.bg(cx.theme().accent))
+            .on_drop(cx.listener(move |page, tag: &DragLibraryTag, window, cx| {
+                cx.stop_propagation();
+                if let Some(files) = page.drag_files(&drop_path) {
+                    page.apply_dropped_tag(tag, &files.paths, window, cx);
+                }
+            }))
+        };
+        row.context_menu(move |menu, _, cx| {
             let page = page.clone();
             let path = menu_path.clone();
-            menu.item(
+            let reveal_page = page.clone();
+            let reveal_path = path.clone();
+            let bookmarked = crate::bookmarks::contains(Path::new(&path), cx);
+            let menu = menu.item(
                 PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
-                    let _ = page.update(cx, |page, cx| page.reveal_path(&path, cx));
+                    let _ = reveal_page.update(cx, |page, cx| page.reveal_path(&reveal_path, cx));
                 }),
-            )
+            );
+            if dir {
+                menu.item(PopupMenuItem::new(if bookmarked { "Remove Bookmark" } else { "Bookmark Folder" })
+                    .icon(Icon::default().path("icons/bookmark.svg"))
+                    .on_click(move |_, window, cx| {
+                        let page = page.clone();
+                        let path = path.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = page.update(cx, |page, cx| page.set_bookmark(Path::new(&path), !bookmarked, cx));
+                        });
+                    }))
+            } else {
+                menu.item(PopupMenuItem::new("Move to…").on_click(move |_, window, cx| {
+                    let page = page.clone();
+                    let path = path.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = page.update(cx, |page, cx| page.open_move_files(&path, window, cx));
+                    });
+                }))
+            }
         })
     }
 
     fn missing_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let groups = self.missing_groups();
         div().id("missing-groups").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3().p_3()
-            .child(div().text_lg().child("Missing files"))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground)
+            .child(div().text_size(px(super::typography(cx).title as f32)).child("Missing files"))
+            .child(div().text_size(px(super::typography(cx).secondary as f32)).text_color(cx.theme().muted_foreground)
                 .child("Files missing after a scan are grouped by their original folder. Choose a destination to review matching names."))
             .when(groups.is_empty(), |el| el.child("No missing files."))
             .children(groups.into_iter().filter(|_| self.relink_plan.is_none()).enumerate().map(|(index, (parent, files))| {
@@ -2105,7 +2530,7 @@ impl BrowserPage {
                     .child(Label::new("Review matches"))
                     .child(plan.destination.display().to_string())
                     .child(format!("{} of {} filenames match. Confirm only if these are the original files.", plan.pairs.len(), plan.total))
-                    .children(plan.pairs.iter().map(|(_, path)| div().text_sm().truncate().child(path.clone())))
+                    .children(plan.pairs.iter().map(|(_, path)| div().text_size(px(super::typography(cx).secondary as f32)).truncate().child(path.clone())))
                     .child(div().flex().gap_2()
                         .child(Button::new("confirm-group").label("Relink matches").disabled(plan.pairs.is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_group(cx))))
@@ -2186,10 +2611,10 @@ impl BrowserPage {
                     el.child(Separator::horizontal())
                 })
                 .when(show_tags, |el| el.child(Label::new("Details")))
-                .child(div().text_lg().child(p.name.clone()))
+                .child(div().text_size(px(super::typography(cx).filename as f32)).child(p.name.clone()))
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(super::typography(cx).secondary as f32))
                         .text_color(cx.theme().muted_foreground)
                         .child(p.mime_type.clone().unwrap_or_else(|| "File".into())),
                 )
@@ -2199,7 +2624,7 @@ impl BrowserPage {
                 })
                 .child(
                     div()
-                        .text_sm()
+                        .text_size(px(super::typography(cx).secondary as f32))
                         .text_color(cx.theme().muted_foreground)
                         .child(p.path.clone()),
                 )
@@ -2210,16 +2635,26 @@ impl BrowserPage {
                         div()
                             .flex()
                             .items_center()
-                            .justify_end()
-                            .when(show_details, |el| {
-                                el.justify_between().child(Label::new("Tags"))
-                            })
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(super::tag_section_label("Tags"))
+                                    .child(
+                                        div()
+                                            .text_size(px(super::typography(cx).tag as f32))
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(self.file_tags.len().to_string()),
+                                    ),
+                            )
                             .child(
                                 Button::new("add-tag")
                                     .ghost()
-                                    .icon(gpui_kit::component::IconName::Plus)
-                                    .accessibility_label("Add tags")
-                                    .tooltip("Add tags")
+                                    .icon(Icon::default().path("icons/tag-tree.svg"))
+                                    .accessibility_label("Apply Tags")
+                                    .tooltip("Apply Tags")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.open_tag_picker(window, cx)
                                     })),
@@ -2228,7 +2663,7 @@ impl BrowserPage {
                     .when(self.file_tags.is_empty(), |el| {
                         el.child(
                             div()
-                                .text_sm()
+                                .text_size(px(super::typography(cx).secondary as f32))
                                 .text_color(cx.theme().muted_foreground)
                                 .child("No tags"),
                         )
@@ -2279,17 +2714,14 @@ impl BrowserPage {
                     .child(
                         div()
                             .mt_1()
-                            .p_2()
-                            .rounded_md()
-                            .bg(cx.theme().secondary)
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(Label::new("Suggestions"))
+                            .child(super::section_label("Suggestions"))
                             .when(self.suggestions.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_sm()
+                                        .text_size(px(super::typography(cx).secondary as f32))
                                         .text_color(cx.theme().muted_foreground)
                                         .child("No suggestions"),
                                 )
@@ -2306,7 +2738,7 @@ impl BrowserPage {
                                             .p_0()
                                             .accessibility_label(format!("Add {}", name))
                                             .tooltip("Add tag")
-                                            .child(super::tag_chip(&name, tag.color.as_deref()))
+                                            .child(super::tag_chip(&name, tag.color.as_deref()).subdued())
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.add_named_tag(&name, cx)
                                             }))
@@ -2330,7 +2762,7 @@ impl BrowserPage {
                                 .flex()
                                 .flex_col()
                                 .gap_2()
-                                .child(Label::new("Preview"))
+                                .child(super::section_label("Preview"))
                                 .child(
                                     div().relative().flex_1().min_h_0().overflow_hidden().child(
                                         img(image)
@@ -2351,15 +2783,21 @@ impl BrowserPage {
 
     pub(crate) fn render_local_graph(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let files = self.selected_files();
+        let slider = self.depth_slider.clone();
         div()
             .id("local-graph-panel")
             .debug_selector(|| "local-graph-panel".to_string())
+            .relative()
             .size_full()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
             .p_3()
+            .gap_2()
+            .when_some(self.graph_error.clone().filter(|_| self.local_graph.is_some()), |el, error| {
+                el.child(div().text_color(cx.theme().danger).child(error))
+            })
             .child(super::local_graph::render(
                 self.local_graph.as_ref(),
                 &self.graph_positions,
@@ -2371,6 +2809,10 @@ impl BrowserPage {
                 self.graph_focus.as_deref(),
                 cx,
             ))
+            .child(
+                div().absolute().top(px(4.)).right(px(4.))
+                    .child(local_graph_options(slider)),
+            )
     }
 
     pub(super) fn set_graph_viewport_side(&mut self, side: Pixels, cx: &mut Context<Self>) {
@@ -2383,6 +2825,7 @@ impl BrowserPage {
 
 impl Render for BrowserPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::app::defer_menu_sync(window, cx);
         let narrow = window.viewport_size().width < px(760.);
         let sidebar_visible = !self.related_only && if narrow {
             self.narrow_sidebar_open
@@ -2408,6 +2851,7 @@ impl Render for BrowserPage {
                         Toolbar::new("browser-navigation-toolbar")
                             .w_full()
                             .min_w_0()
+                            .when(self.related_only, |bar| bar.justify_end())
                             .when(!self.related_only, |bar| bar.child(
                                 ToolbarGroup::new("browser-navigation")
                                     .label("Navigation")
@@ -2450,9 +2894,20 @@ impl Render for BrowserPage {
                                 )
                             })
                             .when(!self.related_only, |bar| bar
-                            .content(self.render_path_bar(cx))
-                            .content(Separator::vertical().h_5())
-                            .content(
+                                .content(self.render_path_bar(cx))
+                                .content({
+                                    let path = self.current.as_ref().map(PathBuf::from).or_else(|| self.last_root.clone());
+                                    let bookmarked = path.as_deref().is_some_and(|p| crate::bookmarks::contains(p, cx));
+                                    Button::new("bookmark-current-folder").ghost()
+                                        .icon(Icon::default().path("icons/bookmark.svg")).selected(bookmarked)
+                                        .disabled(path.is_none() || self.core.is_none())
+                                        .tooltip(if bookmarked { "Remove bookmark" } else { "Bookmark this folder" })
+                                        .on_click(cx.listener(move |page, _, _, cx| {
+                                            if let Some(path) = &path { page.set_bookmark(path, !bookmarked, cx); }
+                                        }))
+                                })
+                                .content(Separator::vertical().h_5()))
+                            .when(!self.related_only, |bar| bar.content(
                                 Button::new("browser-include-subfolders")
                                     .ghost()
                                     .selected(self.include_subfolders)
@@ -2573,12 +3028,20 @@ impl Render for BrowserPage {
                             .px_3()
                             .border_b_1()
                             .border_color(cx.theme().border)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child("Tag filters"),
-                            )
+                            .child(super::tag_section_label("Tag Filters"))
+                            .when(self.related_only, |el| {
+                                el.child(
+                                    Button::new("clear-related-filters")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::default().path("icons/filter-clear.svg"))
+                                        .accessibility_label("Clear all tag filters")
+                                        .tooltip("Clear all tag filters")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_all_tag_filters(cx);
+                                        })),
+                                )
+                            })
                             .children(
                                 self.filter
                                     .iter()
@@ -2605,8 +3068,7 @@ impl Render for BrowserPage {
                                             .child(crate::pages::tag_chip(
                                                 &tag.name,
                                                 tag.color.as_deref(),
-                                            ))
-                                            .child("×")
+                                            ).child(div().pl_1().child("×")))
                                     })
                                     .collect::<Vec<_>>(),
                             ),
@@ -2662,7 +3124,7 @@ impl Render for BrowserPage {
                                         .gap_2()
                                         .px_3()
                                         .py_1()
-                                        .text_xs()
+                                        .text_size(px(super::typography(cx).secondary as f32))
                                         .text_color(cx.theme().muted_foreground)
                                         .child(div().flex_1().child("Name"))
                                         .child(div().w(px(90.)).child("Size"))
@@ -2719,6 +3181,14 @@ impl Render for BrowserPage {
                                         .min_h_0()
                                         .min_w_0()
                                         .overflow_hidden()
+                                        .when(self.selected.len() == 1 && self.preview.is_some(), |el| {
+                                            el.drag_over::<DragLibraryTag>(|style, _, _, cx| style.bg(cx.theme().accent))
+                                                .on_drop(cx.listener(|page, tag: &DragLibraryTag, window, cx| {
+                                                    cx.stop_propagation();
+                                                    let files = page.selected_files();
+                                                    page.apply_dropped_tag(tag, &files, window, cx);
+                                                }))
+                                        })
                                         .child(
                                             div()
                                                 .absolute()

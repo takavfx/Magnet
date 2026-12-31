@@ -4,7 +4,6 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Selectable,
     button::{Button, ButtonGroup, ButtonVariants},
-    label::Label,
     menu::{ContextMenuExt, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
     separator::Separator,
@@ -258,7 +257,7 @@ impl GraphPage {
         self.inspector.clone()
     }
 
-    pub(crate) fn render_inspector(&self, _: &mut Context<Self>) -> AnyElement {
+    pub(crate) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let node = self
             .selected
             .and_then(|index| self.visible.get(index))
@@ -279,7 +278,7 @@ impl GraphPage {
                         .filter(|edge| edge.source == node.id || edge.target == node.id)
                         .count()
                 });
-                el.child(div().text_lg().child(node.label.clone()))
+                el.child(div().text_size(px(super::typography(cx).heading as f32)).child(node.label.clone()))
                     .child(format!("Type: {}", node.node_type))
                     .child(format!("Weight: {}", node.weight))
                     .child(format!("Connections: {connections}"))
@@ -649,7 +648,9 @@ impl GraphPage {
             .test_support()
             .flex()
             .items_center()
-            .h(super::TAG_TREE_ROW_HEIGHT)
+            .gap_1()
+            .min_h(super::TAG_TREE_ROW_HEIGHT)
+            .py(px(3.))
             .rounded_md()
             .cursor_pointer()
             .pl(px(8. + 16. * node.depth as f32))
@@ -671,6 +672,7 @@ impl GraphPage {
                     });
                 },
             ))
+            .child(super::tag_tree_count(node.tag.file_link_count, cx.theme().muted_foreground, cx))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle_filter(id, cx)))
             .context_menu(move |menu, _, _| {
                 let include = menu_target.clone();
@@ -781,7 +783,8 @@ impl GraphPage {
     }
 
     fn animate_frames(&mut self, frames: Vec<Vec<(f32, f32)>>, cx: &mut Context<Self>) {
-        let Some(transition) = LayoutTransition::new(frames, self.display.animation_speed) else {
+        let speed = if self.tag_paths { 100 } else { self.display.animation_speed };
+        let Some(transition) = LayoutTransition::new(frames, speed) else {
             return;
         };
         self.positions = transition.frames[0].clone();
@@ -1165,6 +1168,8 @@ fn node_menu(
         let target = menu_target.clone();
         let open_target = target.clone();
         let open_path = path.clone();
+        let default_target = target.clone();
+        let default_path = path.clone();
         let menu = menu.item(
             PopupMenuItem::new("Open in New Tab").on_click(move |_, _, cx| {
                 let _ = open_target.update(cx, |_, cx| {
@@ -1176,7 +1181,11 @@ fn node_menu(
                 });
             }),
         );
-        menu.item(
+        menu.separator()
+        .item(PopupMenuItem::new("Open in Default App").on_click(move |_, _, cx| {
+            let _ = default_target.update(cx, |page, cx| page.open_file(&default_path, cx));
+        }))
+        .item(
             PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
                 let _ = target.update(cx, |page, cx| page.reveal_path(&path, cx));
             }),
@@ -1235,23 +1244,38 @@ impl Render for GraphPage {
             .unwrap_or_default();
         let menu_origin = self.viewport_origin;
         let graph_target = cx.entity().downgrade();
-        let label_indices: HashSet<_> =
-            if self.display.show_labels && self.scale >= 1.7 && canvas_nodes {
-                menu_positions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (x, y))| {
-                        *x >= 0.
-                            && *y >= 0.
-                            && *x <= viewport.width.as_f32()
-                            && *y <= viewport.height.as_f32()
-                    })
-                    .take(120)
-                    .map(|(i, _)| i)
-                    .collect()
-            } else {
-                HashSet::new()
-            };
+        // Place labels in screen space. The node hit target is only 22px wide;
+        // labels need their own width and must never wrap inside that target.
+        let mut label_widths = HashMap::new();
+        if self.display.show_labels && self.scale >= 1.7
+            && let Some(data) = &self.data
+        {
+            let mut candidates: Vec<_> = self.visible.iter().enumerate().filter_map(|(i, &idx)| {
+                let &(x, y) = positions.get(i)?;
+                (x >= 0. && y >= 0. && x < viewport.width.as_f32()
+                    && y < viewport.height.as_f32()).then_some((i, &data.nodes[idx]))
+            }).collect();
+            candidates.sort_by_key(|(i, _)| (
+                self.selected != Some(*i),
+                self.hovered != Some(*i),
+                std::cmp::Reverse(self.visuals.get(*i).map_or(0, |v| v.degree)),
+            ));
+            let mut occupied: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for (i, node) in candidates {
+                if occupied.len() >= 120 { break; }
+                let (x, y) = positions[i];
+                let left = x + 11. + paints[i].diameter / 2.;
+                let top = y - 9.;
+                let estimated = node.label.chars().map(|c| if c.is_ascii() { 7. } else { 12. }).sum::<f32>() + 4.;
+                let width = estimated.min(180.).min(viewport.width.as_f32() - left);
+                if width < 28. || top < 0. || top + 18. > viewport.height.as_f32() { continue; }
+                if occupied.iter().any(|&(l, t, r, b)| left < r && left + width > l && top < b && top + 18. > t) {
+                    continue;
+                }
+                occupied.push((left, top, left + width, top + 18.));
+                label_widths.insert(i, width);
+            }
+        }
         let highlight = self.display.highlight_neighbors;
         let opacity = self.display.link_opacity as f32 / 100.;
         let selected_edge = cx.theme().primary;
@@ -1484,6 +1508,35 @@ impl Render for GraphPage {
             ))
             .child(
                 div()
+                    .id("graph-active-tag-filters")
+                    .flex()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .h(px(36.))
+                    .overflow_x_scroll()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(super::tag_section_label("Tag Filters"))
+                    .children(
+                        self.filters.iter().map(|id| (*id, false))
+                            .chain(self.excluded_tags.iter().map(|id| (*id, true)))
+                            .filter_map(|(id, excluded)| self.tags.iter().find(|tag| tag.id == id).map(|tag| (tag, excluded)))
+                            .map(|(tag, excluded)| {
+                                let id = tag.id;
+                                div().id(("graph-active-filter", id as u64))
+                                    .flex().items_center().gap_1().cursor_pointer()
+                                    .on_click(cx.listener(move |page, _, _, cx| page.set_filter(id, None, cx)))
+                                    .child(if excluded { "−" } else { "+" })
+                                    .child(super::tag_chip(&tag.name, tag.color.as_deref())
+                                        .child(div().pl_1().child("×")))
+                            }),
+                    ),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
@@ -1501,7 +1554,7 @@ impl Render for GraphPage {
                                     .overflow_y_scroll()
                                     .flex()
                                     .flex_col()
-                                    .child(Label::new("Tag filters"))
+                                    .child(super::tag_section_label("Tag Filters"))
                                     .children(
                                         super::visible_tag_tree(
                                             self.tag_tree.clone(),
@@ -1582,9 +1635,9 @@ impl Render for GraphPage {
                                             .child(lines)
                                             .when_some(self.data.as_ref(), |el, data| {
                                                 el.children(self.visible.iter().enumerate()
-                                                    .filter(|(i, _)| !canvas_nodes || self.hovered == Some(*i)
+                                                        .filter(|(i, _)| !canvas_nodes || self.hovered == Some(*i)
                                                         || self.selected == Some(*i)
-                                                        || label_indices.contains(i))
+                                                        || label_widths.contains_key(i))
                                                     .map(
                                                     |(i, &node_idx)| {
                                                         let node = &data.nodes[node_idx];
@@ -1606,8 +1659,7 @@ impl Render for GraphPage {
                                                         let outlined = paint.outlined;
                                                         let outline_color = cx.theme().muted_foreground;
                                                         let diameter = paint.diameter;
-                                                        let show_label = self.display.show_labels && self.scale >= 1.7
-                                                            && (!canvas_nodes || label_indices.contains(&i));
+                                                        let label_width = label_widths.get(&i).copied();
                                                         div()
                                                     .id(("graph-node", i))
                                                     .test_support()
@@ -1657,9 +1709,10 @@ impl Render for GraphPage {
                                                             .when(outlined, |el| el.border_1().border_color(outline_color))
                                                             .bg(color),
                                                     )
-                                                    .when(show_label, |el| el.child(
+                                                    .when_some(label_width, |el, width| el.child(
                                                         div().absolute().left(px(22. + diameter / 2.)).top(px(2.))
-                                                            .text_xs().text_color(cx.theme().foreground)
+                                                            .w(px(width)).truncate()
+                                                            .text_size(px(if node.node_type == "tag" { super::typography(cx).tag } else { super::typography(cx).filename } as f32)).text_color(cx.theme().foreground)
                                                             .child(node.label.clone())
                                                     ))
                                                     },

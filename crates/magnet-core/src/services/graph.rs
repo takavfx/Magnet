@@ -9,8 +9,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_SCAN_ENTRIES: usize = 20_000;
-const LOCAL_TAG_LIMIT: usize = 16;
-const LOCAL_FILE_LIMIT: usize = 24;
 type AppResult<T> = Result<T, String>;
 
 /// SQLite's data_version is comparable only on the same connection.
@@ -41,84 +39,77 @@ impl GraphChangeMonitor {
     }
 }
 
-/// Build a neighborhood ranked by rarity weighted tag similarity.
-pub fn local_graph(db_path: &Path, root: &Path, file: &Path) -> CoreResult<GraphData> {
+/// Build the file/tag neighborhood up to the given link distance (zero means all).
+pub fn local_graph(db_path: &Path, root: &Path, file: &Path, max_depth: u32) -> CoreResult<GraphData> {
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Node {
+        File(String),
+        Tag(i64),
+    }
     let conn = open_library_connection(db_path)?;
     let paths = LibraryPaths::load(&conn, root)?;
     let key = paths.encode(file)?;
-    let center_id = path_node_id(file);
-    let index = super::graph_similarity::SimilarityIndex::load(&conn, Some(&key))?;
-    let mut graph = GraphData {
-        analysis_mode: "local-similarity".into(),
-        nodes: vec![GraphNode {
-            id: center_id.clone(),
-            label: file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            node_type: "file".into(),
-            depth: Some(0),
-            weight: 0,
-        }],
-        edges: vec![],
-    };
-    let mut tags = index.files.get(&key).cloned().unwrap_or_default();
-    tags.sort_by(|a, b| {
-        index
-            .tag_weight(*b)
-            .total_cmp(&index.tag_weight(*a))
-            .then_with(|| a.cmp(b))
-    });
-    tags.truncate(LOCAL_TAG_LIMIT);
-    let max_tag_weight = tags
-        .first()
-        .map_or(1., |tag| index.tag_weight(*tag))
-        .max(f64::EPSILON);
-    let tag_edge_weight =
-        |tag: i64| ((index.tag_weight(tag) / max_tag_weight) * 1000.).round() as u32;
-    for tag in &tags {
-        let id = format!("tag:{tag}");
-        graph.nodes.push(GraphNode {
-            id: id.clone(),
-            label: index.names[tag].clone(),
-            node_type: "tag".into(),
-            depth: Some(1),
-            weight: 1,
-        });
-        graph.edges.push(GraphEdge {
-            source: center_id.clone(),
-            target: id,
-            edge_type: "tag-file".into(),
-            weight: tag_edge_weight(*tag),
-        });
-    }
-    for (key, score) in index.neighbors(&key, LOCAL_FILE_LIMIT, None) {
-        let path = paths.decode(&key)?;
-        let id = path_node_id(&path);
-        graph.nodes.push(GraphNode {
-            id: id.clone(),
-            label: path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-            node_type: "file".into(),
-            depth: Some(2),
-            weight: (score * 1000.).round() as u32,
-        });
-        for tag in &tags {
-            if index.files[&key].contains(tag) {
-                graph.edges.push(GraphEdge {
-                    source: format!("tag:{tag}"),
-                    target: id.clone(),
-                    edge_type: "tag-file".into(),
-                    weight: tag_edge_weight(*tag),
-                });
+    // Traversal needs the whole index to follow tags beyond the first file.
+    let index = super::graph_similarity::SimilarityIndex::load(&conn, None)?;
+    let center = Node::File(key.clone());
+    let mut visited = HashMap::from([(center.clone(), 0usize)]);
+    let mut ordered = vec![(center, 0u32)];
+    let mut links = std::collections::HashSet::new();
+    let mut cursor = 0;
+    while cursor < ordered.len() {
+        let (node, depth) = ordered[cursor].clone();
+        cursor += 1;
+        if max_depth != 0 && depth >= max_depth {
+            continue;
+        }
+        let neighbors: Vec<Node> = match &node {
+            Node::File(path) => index.files.get(path).into_iter().flatten().copied().map(Node::Tag).collect(),
+            Node::Tag(tag) => index.postings.get(tag).into_iter().flatten().cloned().map(Node::File).collect(),
+        };
+        for neighbor in neighbors {
+            match (&node, &neighbor) {
+                (Node::File(path), Node::Tag(tag)) | (Node::Tag(tag), Node::File(path)) => {
+                    links.insert((path.clone(), *tag));
+                }
+                _ => unreachable!(),
+            }
+            if !visited.contains_key(&neighbor) {
+                visited.insert(neighbor.clone(), ordered.len());
+                ordered.push((neighbor, depth.saturating_add(1)));
             }
         }
     }
-    graph.nodes[0].weight = tags.len() as u32;
+    let mut graph = GraphData {
+        analysis_mode: "local-links".into(),
+        nodes: Vec::with_capacity(ordered.len()),
+        edges: vec![],
+    };
+    for (node, depth) in &ordered {
+        let (id, label, node_type, weight) = match node {
+            Node::File(path_key) => {
+                let path = paths.decode(path_key)?;
+                (path_node_id(&path), path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                 "file".into(), (index.score(&key, path_key) * 1000.).round() as u32)
+            }
+            Node::Tag(tag) => (format!("tag:{tag}"), index.names[tag].clone(), "tag".into(),
+                index.postings.get(tag).map_or(0, |files| files.len() as u32)),
+        };
+        graph.nodes.push(GraphNode { id, label, node_type, depth: Some(*depth), weight });
+    }
+    let max_weight = ordered.iter().filter_map(|(node, _)| match node {
+        Node::Tag(tag) => Some(index.tag_weight(*tag)), _ => None,
+    }).fold(f64::EPSILON, f64::max);
+    let ids: Vec<_> = graph.nodes.iter().map(|node| node.id.clone()).collect();
+    let mut links: Vec<_> = links.into_iter().collect();
+    links.sort();
+    for (path, tag) in links {
+        let a = visited[&Node::File(path)];
+        let b = visited[&Node::Tag(tag)];
+        graph.edges.push(GraphEdge {
+            source: ids[a].clone(), target: ids[b].clone(), edge_type: "tag-file".into(),
+            weight: ((index.tag_weight(tag) / max_weight) * 1000.).round() as u32,
+        });
+    }
     Ok(graph)
 }
 

@@ -1,6 +1,7 @@
 mod app;
 mod appearance;
 mod assets;
+mod bookmarks;
 mod dock_icon;
 mod filter_split;
 mod layout_presets;

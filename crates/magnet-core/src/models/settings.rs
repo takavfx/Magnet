@@ -1,6 +1,31 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_SUGGESTIONS_COUNT: i64 = 200;
+
+/// Application typography sizes in logical pixels.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TypographySettings {
+    pub ui: i64,
+    pub heading: i64,
+    pub tag: i64,
+    pub filename: i64,
+    pub secondary: i64,
+    pub title: i64,
+}
+
+impl Default for TypographySettings {
+    fn default() -> Self {
+        Self { ui: 14, heading: 16, tag: 12, filename: 14, secondary: 13, title: 18 }
+    }
+}
+
+impl TypographySettings {
+    pub fn valid(&self) -> bool {
+        [self.ui, self.heading, self.tag, self.filename, self.secondary, self.title]
+            .into_iter().all(|size| (10..=24).contains(&size))
+    }
+}
 fn default_suggestions_count() -> i64 {
     20
 }
@@ -85,6 +110,11 @@ impl Default for GraphDisplaySettings {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub language: String,
+    /// Maximum link distance in the local graph (1 through 3).
+    #[serde(default = "default_local_graph_depth")]
+    pub local_graph_depth: u32,
+    #[serde(default)]
+    pub typography: TypographySettings,
     #[serde(default = "default_browser_view")]
     pub default_browser_view: String,
     pub metadata_sync_mode: String,
@@ -114,10 +144,14 @@ fn default_true() -> bool {
     true
 }
 
+pub fn default_local_graph_depth() -> u32 { 2 }
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: "en".to_string(),
+            local_graph_depth: default_local_graph_depth(),
+            typography: TypographySettings::default(),
             default_browser_view: default_browser_view(),
             metadata_sync_mode: "db_only".to_string(),
             graph_color_preset: "default".to_string(),
