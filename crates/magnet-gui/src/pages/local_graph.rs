@@ -1,4 +1,5 @@
 use super::browser::BrowserPage;
+use gpui_kit::base::ElementExt as _;
 use gpui_kit::component::{
     ActiveTheme, Sizable,
     button::{Button, ButtonVariants},
@@ -33,7 +34,8 @@ fn seeds(graph: &GraphData) -> Vec<(f32, f32)> {
             } else {
                 let index = file;
                 file += 1;
-                (index, files, 0.41)
+                let similarity = (node.weight as f32 / 1000.).clamp(0., 1.);
+                (index, files, 0.43 - 0.10 * similarity)
             };
             let angle = std::f32::consts::TAU * index as f32 / count.max(1) as f32
                 - std::f32::consts::FRAC_PI_2;
@@ -94,6 +96,7 @@ pub(super) fn positions(graph: &GraphData) -> Vec<(f32, f32)> {
 pub(super) fn render(
     graph: Option<&GraphData>,
     points: &[(f32, f32)],
+    viewport_side: Pixels,
     tags: &[Tag],
     core: Option<Arc<MagnetCore>>,
     error: Option<&str>,
@@ -144,6 +147,7 @@ pub(super) fn render(
             Some((
                 *index.get(edge.source.as_str())?,
                 *index.get(edge.target.as_str())?,
+                (edge.weight as f32 / 1000.).clamp(0., 1.),
             ))
         })
         .collect();
@@ -154,14 +158,13 @@ pub(super) fn render(
     };
     let active = cx.theme().primary;
     let tag_color = cx.theme().muted_foreground;
-    let file_color = cx.theme().foreground;
     let lines = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            for (a, b) in edges {
+            for (a, b, strength) in edges {
                 let (ax, ay) = line_points[a];
                 let (bx, by) = line_points[b];
-                let mut line = PathBuilder::stroke(px(1.));
+                let mut line = PathBuilder::stroke(px(0.6 + strength * 0.8));
                 line.move_to(point(
                     bounds.origin.x + bounds.size.width * ax,
                     bounds.origin.y + bounds.size.height * ay,
@@ -185,6 +188,8 @@ pub(super) fn render(
         .map(|(i, node)| {
             let (x, y) = points[i];
             let label = node.label.clone();
+            let similarity = (node.node_type == "file" && node.depth == Some(2))
+                .then_some(node.weight as f32 / 1000.);
             let path = node.id.strip_prefix("path:").map(str::to_owned);
             let tag_id = (node.node_type == "tag")
                 .then(|| {
@@ -197,19 +202,24 @@ pub(super) fn render(
                 .and_then(|id| tags.iter().find(|tag| tag.id == id))
                 .and_then(|tag| super::tag_color(tag.color.as_deref()))
                 .unwrap_or(tag_color);
-            let clickable = i != 0 && node.node_type == "file" && path.is_some();
+            let clickable = matches!(node.node_type.as_str(), "file" | "symlink") && path.is_some();
+            let file_click_path = path.clone();
             let diameter = if i == 0 { 14. } else { 9. };
             let target = cx.entity().downgrade();
             let menu_path = path.clone();
-            let preview_path = path.clone();
+            let preview_path = matches!(node.node_type.as_str(), "file" | "symlink")
+                .then(|| path.clone())
+                .flatten();
             let preview_core = core.clone();
             let node_color = if i == 0 {
                 active
             } else if tag_id.is_some() {
                 color
             } else {
-                file_color
+                super::graph_node_color(&node.node_type, cx)
             };
+            let outlined = i != 0 && tag_id.is_none();
+            let outline_color = cx.theme().muted_foreground;
             div()
                 .id(("local-node", i))
                 .debug_selector(move || format!("local-graph-node-{i}"))
@@ -228,32 +238,66 @@ pub(super) fn render(
                         .w(px(diameter))
                         .h(px(diameter))
                         .rounded_full()
+                        .when(outlined, |el| el.border_1().border_color(outline_color))
                         .bg(node_color),
                 )
                 .tooltip(move |window, cx| {
                     if let Some(path) = preview_path.clone()
                         && let Some(core) = preview_core.clone()
                     {
-                        cx.new(|cx| GraphPreview::new(label.clone(), path, core, cx))
-                            .into()
+                        cx.new(|cx| {
+                            GraphPreview::new(label.clone(), path, core, cx)
+                                .with_similarity(similarity)
+                        })
+                        .into()
                     } else {
                         gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
                     }
                 })
                 .when(clickable, |el| {
-                    el.cursor_pointer().on_click(
-                        cx.listener(move |this, _, _, cx| this.focus_local_graph(path.clone(), cx)),
-                    )
+                    el.cursor_pointer().on_click(cx.listener(
+                        move |this, event: &ClickEvent, _, cx| {
+                            if !event.modifiers().modified() {
+                                if let Some(path) = &file_click_path {
+                                    this.local_graph_file_click(
+                                        path.clone(),
+                                        event.click_count(),
+                                        i != 0,
+                                        cx,
+                                    );
+                                }
+                            }
+                        },
+                    ))
                 })
                 .context_menu(move |menu, _, _| {
                     if let Some(id) = tag_id {
                         let target = target.clone();
-                        menu.item(PopupMenuItem::new("Show files with this tag").on_click(
-                            move |_, window, cx| {
-                                let _ = target
-                                    .update(cx, |page, cx| page.open_tag_files(id, window, cx));
+                        let include = target.clone();
+                        let exclude = target.clone();
+                        menu.item(PopupMenuItem::new("Add to tag filters").on_click(
+                            move |_, _, cx| {
+                                let _ = include.update(cx, |page, cx| {
+                                    page.request_local_graph_filter(id, false, cx)
+                                });
                             },
                         ))
+                        .item(PopupMenuItem::new("Exclude from tag filters").on_click(
+                            move |_, _, cx| {
+                                let _ = exclude.update(cx, |page, cx| {
+                                    page.request_local_graph_filter(id, true, cx)
+                                });
+                            },
+                        ))
+                        .separator()
+                        .item(
+                            PopupMenuItem::new("Show files with this tag").on_click(
+                                move |_, window, cx| {
+                                    let _ = target
+                                        .update(cx, |page, cx| page.open_tag_files(id, window, cx));
+                                },
+                            ),
+                        )
                     } else if let Some(path) = menu_path.clone() {
                         let target = target.clone();
                         let open_path = path.clone();
@@ -276,16 +320,41 @@ pub(super) fn render(
                 })
         })
         .collect::<Vec<_>>();
+    let target = cx.entity().downgrade();
     container = container.child(
         div()
-            .relative()
             .w_full()
             .flex_1()
             .min_h_0()
+            .overflow_hidden()
             .rounded_md()
             .bg(cx.theme().muted)
-            .child(lines)
-            .children(nodes),
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_prepaint(move |bounds, window, cx| {
+                let side = if bounds.size.width < bounds.size.height {
+                    bounds.size.width
+                } else {
+                    bounds.size.height
+                };
+                if side != viewport_side {
+                    let target = target.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ =
+                            target.update(cx, |page, cx| page.set_graph_viewport_side(side, cx));
+                    });
+                }
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_shrink_0()
+                    .w(viewport_side)
+                    .h(viewport_side)
+                    .child(lines)
+                    .children(nodes),
+            ),
     );
     if graph.nodes.len() == 1 {
         container = container.child(div().text_sm().child("No tags or related files."));
@@ -293,13 +362,19 @@ pub(super) fn render(
     container
 }
 
-struct GraphPreview {
+pub(super) struct GraphPreview {
     label: String,
     image: Option<PathBuf>,
+    similarity: Option<f32>,
 }
 
 impl GraphPreview {
-    fn new(label: String, path: String, core: Arc<MagnetCore>, cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(
+        label: String,
+        path: String,
+        core: Arc<MagnetCore>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let task = cx
             .background_executor()
             .spawn(async move { core.get_file_preview(&path) });
@@ -318,7 +393,16 @@ impl GraphPreview {
             });
         })
         .detach();
-        Self { label, image: None }
+        Self {
+            label,
+            image: None,
+            similarity: None,
+        }
+    }
+
+    fn with_similarity(mut self, similarity: Option<f32>) -> Self {
+        self.similarity = similarity;
+        self
     }
 }
 
@@ -344,5 +428,12 @@ impl Render for GraphPreview {
                 )
             })
             .child(div().text_sm().truncate().child(self.label.clone()))
+            .when_some(self.similarity, |el, score| {
+                el.child(
+                    div()
+                        .text_sm()
+                        .child(format!("Similarity: {:.0}%", score * 100.)),
+                )
+            })
     }
 }

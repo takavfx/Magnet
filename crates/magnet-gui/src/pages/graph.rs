@@ -1,10 +1,12 @@
-use crate::pages::browser::BrowserPage;
+use super::graph_layout::{self, Edge};
+use crate::pages::browser::{BrowserPage, LocalGraphFilter};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Selectable,
-    button::{Button, ButtonVariants},
+    ActiveTheme, Disableable, Icon, IconName, Selectable,
+    button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
     menu::{ContextMenuExt, PopupMenuItem},
+    resizable::{h_resizable, resizable_panel},
     separator::Separator,
     toolbar::{Toolbar, ToolbarGroup},
 };
@@ -14,15 +16,96 @@ use magnet_core::{
     MagnetCore,
     models::{
         graph::GraphData,
+        settings::GraphDisplaySettings,
         tag::{Tag, TagTreeNode},
     },
 };
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
-const VISIBLE_LIMIT: usize = 180;
+const CANVAS_THRESHOLD: usize = 300;
+
+#[derive(Clone, Default)]
+struct NodeVisual {
+    degree: usize,
+    tag: Option<i64>,
+    folder: Option<String>,
+    cluster: usize,
+    clustered: bool,
+}
+
+fn group_color(key: &str, cx: &App) -> Hsla {
+    // Stable across runs and independent of HashMap iteration order.
+    let hash = key
+        .bytes()
+        .fold(2166136261u32, |h, b| (h ^ b as u32).wrapping_mul(16777619));
+    const COLORS: &[&str] = &[
+        "#60A5FA", "#34D399", "#FBBF24", "#F87171", "#C084FC", "#2DD4BF", "#FB923C",
+    ];
+    super::tag_color(Some(COLORS[hash as usize % COLORS.len()]))
+        .unwrap_or(cx.theme().muted_foreground)
+}
+
+#[derive(Clone, Copy)]
+struct NodePaint {
+    color: Hsla,
+    diameter: f32,
+    outlined: bool,
+}
+
+struct LayoutTransition {
+    frames: Vec<Vec<(f32, f32)>>,
+    started: Instant,
+    duration: Duration,
+}
+
+impl LayoutTransition {
+    fn new(frames: Vec<Vec<(f32, f32)>>, speed: u32) -> Option<Self> {
+        if frames.len() < 2 || frames[0].is_empty() {
+            return None;
+        }
+        // The speed setting maps to 3 seconds at 10 and 1 second at 100.
+        let millis = 3000 - (speed.clamp(10, 100) - 10) * 2000 / 90;
+        Some(Self {
+            frames,
+            started: Instant::now(),
+            duration: Duration::from_millis(millis as u64),
+        })
+    }
+
+    fn advance(&mut self, positions: &mut [(f32, f32)]) -> bool {
+        self.advance_elapsed(positions, self.started.elapsed())
+    }
+
+    fn advance_elapsed(&self, positions: &mut [(f32, f32)], elapsed: Duration) -> bool {
+        let t = (elapsed.as_secs_f32() / self.duration.as_secs_f32()).clamp(0., 1.);
+        let eased = t * t * (3. - 2. * t);
+        let at = eased * (self.frames.len() - 1) as f32;
+        let a = (at.floor() as usize).min(self.frames.len() - 1);
+        let b = (a + 1).min(self.frames.len() - 1);
+        let mix = at - a as f32;
+        for (i, pos) in positions.iter_mut().enumerate() {
+            if let (Some(from), Some(to)) = (self.frames[a].get(i), self.frames[b].get(i)) {
+                *pos = (
+                    from.0 + (to.0 - from.0) * mix,
+                    from.1 + (to.1 - from.1) * mix,
+                );
+            }
+        }
+        t >= 1.
+    }
+}
+
+pub(crate) enum GraphNavigation {
+    File(String),
+    Folder(String),
+    Tag(i64),
+}
+
+impl EventEmitter<GraphNavigation> for GraphPage {}
 
 #[derive(Clone, Copy)]
 enum GraphDrag {
@@ -34,6 +117,7 @@ enum GraphDrag {
         index: usize,
         start: Point<Pixels>,
         position: (f32, f32),
+        moved: bool,
     },
 }
 
@@ -41,22 +125,38 @@ pub struct GraphPage {
     core: Option<Arc<MagnetCore>>,
     inspector: Entity<BrowserPage>,
     _inspector_subscription: Subscription,
+    _filter_subscription: Subscription,
     data: Option<GraphData>,
     tags: Vec<Tag>,
     tag_tree: Vec<TagTreeNode>,
     closed_tags: HashSet<i64>,
     filters: Vec<i64>,
+    filter_split: crate::filter_split::FilterSplit,
     excluded_tags: Vec<i64>,
     advanced: bool,
+    tag_paths: bool,
+    similarity: bool,
     scale: f32,
     viewport: Size<Pixels>,
     pan: (f32, f32),
     drag: Option<GraphDrag>,
     positions: Vec<(f32, f32)>,
-    edges: Vec<(usize, usize, String)>,
+    rest_positions: Vec<(f32, f32)>,
+    springs: HashMap<usize, (f32, f32)>,
+    spring_running: bool,
+    edges: Vec<Edge>,
+    visuals: Vec<NodeVisual>,
+    display: GraphDisplaySettings,
+    layout_dirty: bool,
+    hovered: Option<usize>,
+    viewport_origin: Point<Pixels>,
+    simulation_frames: u32,
+    layout_frames: Vec<Vec<(f32, f32)>>,
+    transition: Option<LayoutTransition>,
     visible: Vec<usize>,
     selected: Option<usize>,
     database: Option<std::path::PathBuf>,
+    change_monitor: Option<magnet_core::services::graph::GraphChangeMonitor>,
     root: Option<std::path::PathBuf>,
     status: Option<String>,
     active: bool,
@@ -66,16 +166,38 @@ pub struct GraphPage {
 }
 
 impl GraphPage {
+    pub(crate) fn filter_width(&self) -> f32 {
+        self.filter_split.width()
+    }
+
+    pub(crate) fn restore_filter_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        self.filter_split.restore(width);
+        cx.notify();
+    }
+
     pub fn new(core: Option<Arc<MagnetCore>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let inspector = cx.new(|cx| BrowserPage::new_inspector(core.clone(), window, cx));
         let inspector_subscription = cx.observe(&inspector, |_, _, cx| cx.notify());
+        let filter_subscription = cx.subscribe(
+            &inspector,
+            |this: &mut Self, _, event: &LocalGraphFilter, cx| {
+                this.set_filter(event.id, Some(event.exclude), cx);
+            },
+        );
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(std::time::Duration::from_secs(3)).await;
                 if this
                     .update(cx, |this, cx| {
-                        if this.active && this.live && !this.loading {
+                        if this.active
+                            && this.live
+                            && !this.loading
+                            && this
+                                .change_monitor
+                                .as_mut()
+                                .is_none_or(|m| m.changed().unwrap_or(true))
+                        {
                             this.refresh(cx);
                             this.analyze(cx);
                         }
@@ -91,22 +213,38 @@ impl GraphPage {
             core,
             inspector,
             _inspector_subscription: inspector_subscription,
+            _filter_subscription: filter_subscription,
             data: None,
             tags: vec![],
             tag_tree: vec![],
             closed_tags: HashSet::new(),
             filters: vec![],
+            filter_split: crate::filter_split::FilterSplit::new(180.),
             excluded_tags: vec![],
             advanced: false,
+            tag_paths: false,
+            similarity: true,
             scale: 1.,
             viewport: size(px(600.), px(500.)),
             pan: (0., 0.),
             drag: None,
             positions: vec![],
+            rest_positions: vec![],
+            springs: HashMap::new(),
+            spring_running: false,
             edges: vec![],
+            visuals: vec![],
+            display: GraphDisplaySettings::default(),
+            layout_dirty: false,
+            hovered: None,
+            viewport_origin: point(px(0.), px(0.)),
+            simulation_frames: 0,
+            layout_frames: vec![],
+            transition: None,
             visible: vec![],
             selected: None,
             database: None,
+            change_monitor: None,
             root: None,
             status: None,
             active: false,
@@ -120,8 +258,51 @@ impl GraphPage {
         self.inspector.clone()
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        self.active
+    pub(crate) fn render_inspector(&self, _: &mut Context<Self>) -> AnyElement {
+        let node = self
+            .selected
+            .and_then(|index| self.visible.get(index))
+            .and_then(|&index| self.data.as_ref()?.nodes.get(index));
+        div()
+            .id("graph-inspector")
+            .size_full()
+            .overflow_y_scroll()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .when_none(&node, |el| el.child("Select a node to view its details."))
+            .when_some(node, |el, node| {
+                let connections = self.data.as_ref().map_or(0, |data| {
+                    data.edges
+                        .iter()
+                        .filter(|edge| edge.source == node.id || edge.target == node.id)
+                        .count()
+                });
+                el.child(div().text_lg().child(node.label.clone()))
+                    .child(format!("Type: {}", node.node_type))
+                    .child(format!("Weight: {}", node.weight))
+                    .child(format!("Connections: {connections}"))
+            })
+            .into_any_element()
+    }
+
+    pub(crate) fn render_file_details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let file = self
+            .selected
+            .and_then(|index| self.visible.get(index))
+            .and_then(|&index| self.data.as_ref()?.nodes.get(index))
+            .is_some_and(|node| matches!(node.node_type.as_str(), "file" | "symlink"));
+        if file {
+            self.inspector
+                .update(cx, |page, cx| page.render_details(cx))
+        } else {
+            div()
+                .size_full()
+                .p_3()
+                .child("Select a file to view its details.")
+                .into_any_element()
+        }
     }
 
     pub(crate) fn status_details(&self) -> String {
@@ -129,9 +310,15 @@ impl GraphPage {
             .and_then(|i| self.visible.get(i))
             .and_then(|&i| self.data.as_ref()?.nodes.get(i))
             .map(|node| {
+                let connections = self.data.as_ref().map_or(0, |data| {
+                    data.edges
+                        .iter()
+                        .filter(|edge| edge.source == node.id || edge.target == node.id)
+                        .count()
+                });
                 format!(
-                    "Node details · {} · {} · Weight: {}",
-                    node.label, node.node_type, node.weight
+                    "Node details · {} · {} · Weight: {} · Connections: {}",
+                    node.label, node.node_type, node.weight, connections
                 )
             })
             .unwrap_or_else(|| "Select a node to view details".into())
@@ -165,11 +352,39 @@ impl GraphPage {
         cx.notify();
     }
 
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if self.selected.take().is_some() {
+            self.inspector
+                .update(cx, |page, cx| page.inspect_file(None, cx));
+            cx.notify();
+        }
+    }
+
+    fn reveal_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(core) = &self.core {
+            self.status = core
+                .reveal_in_file_manager(path)
+                .err()
+                .map(|e| e.to_string());
+            cx.notify();
+        }
+    }
+
+    fn open_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(core) = &self.core {
+            self.status = core.open_in_default_app(path).err().map(|e| e.to_string());
+            cx.notify();
+        }
+    }
+
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         let Some(core) = &self.core else { return };
         let db = core.active_db_path().ok();
         let root = core.get_root_directory().ok().flatten();
         if self.database != db || self.root != root {
+            self.change_monitor = db
+                .as_deref()
+                .and_then(|p| magnet_core::services::graph::GraphChangeMonitor::open(p).ok());
             self.database = db;
             self.root = root;
             self.data = None;
@@ -180,6 +395,13 @@ impl GraphPage {
             self.inspector
                 .update(cx, |page, cx| page.inspect_file(None, cx));
             self.status = None;
+            self.layout_dirty = true;
+        }
+        if let Ok(settings) = core.get_settings()
+            && self.display != settings.graph_display
+        {
+            self.display = settings.graph_display;
+            self.layout_dirty = true;
         }
         match core.list_all_tags() {
             Ok(tags) => self.tags = tags,
@@ -188,6 +410,51 @@ impl GraphPage {
         match core.build_tag_tree() {
             Ok(tree) => self.tag_tree = tree,
             Err(e) => self.status = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    pub(super) fn display_settings(&self) -> &GraphDisplaySettings {
+        &self.display
+    }
+
+    pub(super) fn change_display(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut GraphDisplaySettings),
+    ) {
+        let mut next = self.display.clone();
+        change(&mut next);
+        if next == self.display {
+            return;
+        }
+        let needs_layout = next.link_strength != self.display.link_strength
+            || next.link_distance != self.display.link_distance
+            || next.repulsion != self.display.repulsion
+            || next.center_force != self.display.center_force
+            || next.min_similarity != self.display.min_similarity
+            || next.max_connections != self.display.max_connections
+            || next.max_nodes != self.display.max_nodes
+            || next.show_tags != self.display.show_tags
+            || next.show_folders != self.display.show_folders
+            || next.show_similarity != self.display.show_similarity
+            || next.show_isolated != self.display.show_isolated
+            || next.animate_layout != self.display.animate_layout;
+        if let Some(core) = &self.core {
+            let saved = core.get_settings().and_then(|mut settings| {
+                settings.graph_display = next.clone();
+                core.update_settings(&settings)
+            });
+            if let Err(error) = saved {
+                self.status = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        }
+        self.display = next;
+        if needs_layout {
+            self.layout_dirty = true;
+            self.analyze(cx);
         }
         cx.notify();
     }
@@ -212,11 +479,31 @@ impl GraphPage {
         self.generation += 1;
         let generation = self.generation;
         let advanced = self.advanced;
+        let tag_paths = self.tag_paths;
+        let similarity = self.similarity;
         let filters = self.filters.clone();
         let excluded = self.excluded_tags.clone();
+        let display = self.display.clone();
+        let previous = if self.layout_dirty {
+            None
+        } else {
+            self.data.clone()
+        };
         self.loading = true;
         let task = cx.background_executor().spawn(async move {
-            core.analyze_graph_with_filters(None, advanced, &filters, &excluded)
+            let data = if similarity {
+                core.analyze_similarity_graph(None, advanced, &filters, &excluded)
+            } else if tag_paths {
+                core.analyze_tag_paths_graph(None, advanced, &filters, &excluded)
+            } else {
+                core.analyze_graph_with_filters(None, advanced, &filters, &excluded)
+            }?;
+            let prepared = if previous.as_ref() == Some(&data) {
+                None
+            } else {
+                Some(prepare_graph(&data, similarity, &display))
+            };
+            Ok::<_, magnet_core::error::CoreError>((data, prepared))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -226,43 +513,45 @@ impl GraphPage {
                 }
                 this.loading = false;
                 match result {
-                    Ok(data) if this.data.as_ref() == Some(&data) => {
+                    Ok((_, None)) => {
                         if this.status.take().is_some() {
                             cx.notify();
                         }
                     }
-                    Ok(data) => {
+                    Ok((data, Some(prepared))) => {
                         let selected_id = this
                             .selected
                             .and_then(|i| this.visible.get(i))
                             .and_then(|&i| this.data.as_ref()?.nodes.get(i))
                             .map(|node| node.id.clone());
-                        let mut visible: Vec<_> = (0..data.nodes.len()).collect();
-                        visible.sort_by(|&a, &b| {
-                            data.nodes[b]
-                                .weight
-                                .cmp(&data.nodes[a].weight)
-                                .then_with(|| data.nodes[a].id.cmp(&data.nodes[b].id))
-                        });
-                        visible.truncate(VISIBLE_LIMIT);
-                        let indices: HashMap<_, _> = visible
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &n)| (data.nodes[n].id.as_str(), i))
-                            .collect();
-                        let edges: Vec<_> = data
-                            .edges
-                            .iter()
-                            .filter_map(|e| {
-                                Some((
-                                    *indices.get(e.source.as_str())?,
-                                    *indices.get(e.target.as_str())?,
-                                    e.edge_type.clone(),
-                                ))
+                        let PreparedGraph {
+                            visible,
+                            edges,
+                            positions,
+                            frames,
+                            visuals,
+                        } = prepared;
+                        let previous: HashMap<_, _> = this
+                            .data
+                            .as_ref()
+                            .map(|old| {
+                                this.visible
+                                    .iter()
+                                    .zip(&this.positions)
+                                    .map(|(&i, &pos)| (old.nodes[i].id.clone(), pos))
+                                    .collect()
                             })
-                            .collect();
-                        this.positions = layout(visible.len(), &edges);
+                            .unwrap_or_default();
+                        this.positions = positions;
+                        this.rest_positions = this.positions.clone();
+                        this.layout_frames = frames;
+                        this.transition = None;
+                        this.springs.clear();
+                        this.simulation_frames = 0;
                         this.edges = edges;
+                        this.visuals = visuals;
+                        this.hovered = None;
+                        this.layout_dirty = false;
                         this.visible = visible;
                         this.selected = selected_id.as_ref().and_then(|id| {
                             this.visible.iter().position(|&i| data.nodes[i].id == *id)
@@ -273,6 +562,31 @@ impl GraphPage {
                         }
                         this.status = None;
                         this.data = Some(data);
+                        if this.active && this.display.animate_layout {
+                            let frames = if previous.is_empty() {
+                                this.layout_frames.clone()
+                            } else {
+                                let from = this
+                                    .visible
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, &n)| {
+                                        previous
+                                            .get(&this.data.as_ref().unwrap().nodes[n].id)
+                                            .copied()
+                                            .unwrap_or_else(|| {
+                                                this.layout_frames
+                                                    .first()
+                                                    .and_then(|f| f.get(i))
+                                                    .copied()
+                                                    .unwrap_or(this.positions[i])
+                                            })
+                                    })
+                                    .collect();
+                                vec![from, this.positions.clone()]
+                            };
+                            this.animate_frames(frames, cx);
+                        }
                         cx.notify();
                     }
                     Err(e) => {
@@ -335,7 +649,7 @@ impl GraphPage {
             .test_support()
             .flex()
             .items_center()
-            .h_8()
+            .h(super::TAG_TREE_ROW_HEIGHT)
             .rounded_md()
             .cursor_pointer()
             .pl(px(8. + 16. * node.depth as f32))
@@ -377,7 +691,7 @@ impl GraphPage {
     }
 
     fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
-        self.scale = (self.scale + delta).clamp(0.4, 2.5);
+        self.scale = (self.scale + delta).clamp(0.2, 6.);
         cx.notify();
     }
 
@@ -393,7 +707,22 @@ impl GraphPage {
                 index,
                 start,
                 position: origin,
+                moved,
             }) => {
+                let dx = (position.x - start.x).as_f32();
+                let dy = (position.y - start.y).as_f32();
+                if !moved && dx.hypot(dy) < 4. {
+                    return;
+                }
+                if !moved {
+                    self.drag = Some(GraphDrag::Node {
+                        index,
+                        start,
+                        position: origin,
+                        moved: true,
+                    });
+                    self.start_simulation(cx);
+                }
                 let unit = self
                     .viewport
                     .width
@@ -402,72 +731,459 @@ impl GraphPage {
                     .max(1.)
                     * self.scale;
                 if let Some(node) = self.positions.get_mut(index) {
-                    *node = (
-                        origin.0 + (position.x - start.x).as_f32() / unit,
-                        origin.1 + (position.y - start.y).as_f32() / unit,
-                    );
+                    *node = (origin.0 + dx / unit, origin.1 + dy / unit);
                 }
             }
             None => return,
         }
         cx.notify();
     }
+
+    fn start_simulation(&mut self, cx: &mut Context<Self>) {
+        self.simulation_frames = 0;
+        if self.spring_running {
+            return;
+        }
+        self.spring_running = true;
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                timer.timer(std::time::Duration::from_millis(16)).await;
+                let Ok(done) = this.update(cx, |this, cx| this.tick_springs(cx)) else {
+                    break;
+                };
+                if done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn finish_drag(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.drag.take(), Some(GraphDrag::Node { moved: true, .. })) {
+            self.start_simulation(cx);
+        }
+    }
+
+    fn begin_node_drag(&mut self, index: usize, position: Point<Pixels>) {
+        // A press freezes any layout transition at its current position.
+        if self.transition.take().is_some() {
+            self.rest_positions = self.positions.clone();
+            self.springs.clear();
+        }
+        self.drag = Some(GraphDrag::Node {
+            index,
+            start: position,
+            position: self.positions[index],
+            moved: false,
+        });
+    }
+
+    fn animate_frames(&mut self, frames: Vec<Vec<(f32, f32)>>, cx: &mut Context<Self>) {
+        let Some(transition) = LayoutTransition::new(frames, self.display.animation_speed) else {
+            return;
+        };
+        self.positions = transition.frames[0].clone();
+        self.transition = Some(transition);
+        self.springs.clear();
+        self.start_simulation(cx);
+    }
+
+    fn replay_layout(&mut self, cx: &mut Context<Self>) {
+        if !self.layout_frames.is_empty() {
+            self.rest_positions = self.layout_frames.last().cloned().unwrap_or_default();
+            self.animate_frames(self.layout_frames.clone(), cx);
+            cx.notify();
+        }
+    }
+
+    fn tick_springs(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.active
+            && let Some(transition) = &mut self.transition
+        {
+            let done = transition.advance(&mut self.positions);
+            if done {
+                self.transition = None;
+                self.positions.clone_from(&self.rest_positions);
+                self.spring_running = false;
+            }
+            cx.notify();
+            return done;
+        }
+        let dragging_node = matches!(self.drag, Some(GraphDrag::Node { .. }));
+        if !self.active
+            || self.positions.is_empty()
+            || (!dragging_node && self.simulation_frames >= 120)
+        {
+            self.spring_running = false;
+            self.springs.clear();
+            self.transition = None;
+            self.positions.clone_from(&self.rest_positions);
+            return true;
+        }
+        let pinned = match self.drag {
+            Some(GraphDrag::Node { index, .. }) => Some(index),
+            _ => None,
+        };
+        let mut velocities: Vec<_> = (0..self.positions.len())
+            .map(|i| self.springs.get(&i).copied().unwrap_or_default())
+            .collect();
+        let moving = graph_layout::deform(
+            &mut self.positions,
+            &mut velocities,
+            &self.rest_positions,
+            &self.edges,
+            &self.display,
+            pinned,
+        );
+        self.springs = velocities.into_iter().enumerate().collect();
+        if dragging_node {
+            self.simulation_frames = 0;
+        } else {
+            self.simulation_frames += 1;
+        }
+        cx.notify();
+        if !moving && !dragging_node {
+            self.spring_running = false;
+            self.springs.clear();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 // A bounded force layout for the visible portion of the graph.
-fn layout(n: usize, edges: &[(usize, usize, String)]) -> Vec<(f32, f32)> {
-    if n == 0 {
-        return vec![];
+fn edge_strength(kind: &str, weight: u32) -> f32 {
+    match kind {
+        "similarity" => (weight as f32 / 1000.).clamp(0., 1.) * 2.,
+        "path" => 0.35,
+        "tag-hierarchy" => 0.65,
+        "tag-file" => 0.85,
+        _ => 1.,
     }
-    let mut p: Vec<(f32, f32)> = (0..n)
-        .map(|i| {
-            let a = i as f32 * 2.399963;
-            let r = (i as f32 + 1.).sqrt() * 18.;
-            (r * a.cos(), r * a.sin())
+}
+
+struct PreparedGraph {
+    visible: Vec<usize>,
+    edges: Vec<Edge>,
+    positions: Vec<(f32, f32)>,
+    frames: Vec<Vec<(f32, f32)>>,
+    visuals: Vec<NodeVisual>,
+}
+
+fn edge_enabled(kind: &str, settings: &GraphDisplaySettings) -> bool {
+    match kind {
+        "similarity" => settings.show_similarity,
+        "tag-file" | "tag-hierarchy" => settings.show_tags,
+        "path" => settings.show_folders,
+        _ => true,
+    }
+}
+
+fn prepare_graph(
+    data: &GraphData,
+    similarity: bool,
+    settings: &GraphDisplaySettings,
+) -> PreparedGraph {
+    let limit = settings.max_nodes.clamp(50, 5000) as usize;
+    let mut visible: Vec<_> = (0..data.nodes.len()).collect();
+    visible.sort_by(|&a, &b| {
+        data.nodes[b]
+            .weight
+            .cmp(&data.nodes[a].weight)
+            .then_with(|| data.nodes[a].id.cmp(&data.nodes[b].id))
+    });
+    if !settings.show_isolated {
+        let connected: HashSet<_> = data
+            .edges
+            .iter()
+            .filter(|e| edge_enabled(&e.edge_type, settings))
+            .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+            .collect();
+        visible.retain(|&i| connected.contains(data.nodes[i].id.as_str()));
+    }
+    if similarity && settings.show_similarity {
+        let linked: HashSet<_> = data
+            .edges
+            .iter()
+            .filter(|e| e.edge_type == "similarity")
+            .flat_map(|e| [e.source.as_str(), e.target.as_str()])
+            .collect();
+        let (files, structure): (Vec<_>, Vec<_>) = visible
+            .into_iter()
+            .partition(|&i| linked.contains(data.nodes[i].id.as_str()));
+        let file_count = files.len().min(limit * 3 / 4);
+        let structure_count = structure.len().min(limit - file_count);
+        visible = files
+            .iter()
+            .take(file_count)
+            .chain(structure.iter().take(structure_count))
+            .copied()
+            .collect();
+        let remaining = limit.saturating_sub(visible.len());
+        visible.extend(files.iter().skip(file_count).take(remaining).copied());
+    } else {
+        visible.truncate(limit);
+    }
+    let indices: HashMap<_, _> = visible
+        .iter()
+        .enumerate()
+        .map(|(i, &n)| (data.nodes[n].id.as_str(), i))
+        .collect();
+    let edges: Vec<Edge> = data
+        .edges
+        .iter()
+        .filter(|e| edge_enabled(&e.edge_type, settings))
+        .filter_map(|e| {
+            Some((
+                *indices.get(e.source.as_str())?,
+                *indices.get(e.target.as_str())?,
+                e.edge_type.clone(),
+                edge_strength(&e.edge_type, e.weight),
+            ))
         })
         .collect();
-    for step in 0..45 {
-        let mut force = vec![(0f32, 0f32); n];
-        for i in 0..n {
-            for j in i + 1..n {
-                let dx = p[i].0 - p[j].0;
-                let dy = p[i].1 - p[j].1;
-                let d2 = (dx * dx + dy * dy).max(4.);
-                let f = 700. / d2;
-                force[i].0 += dx * f;
-                force[i].1 += dy * f;
-                force[j].0 -= dx * f;
-                force[j].1 -= dy * f;
+    let mut visuals = vec![NodeVisual::default(); visible.len()];
+    let mut tag_counts: HashMap<i64, usize> = HashMap::new();
+    for (a, b, _, _) in &edges {
+        visuals[*a].degree += 1;
+        visuals[*b].degree += 1;
+    }
+    // Color groups remain available when tag links or tag nodes are hidden.
+    for e in data.edges.iter().filter(|e| e.edge_type == "tag-file") {
+        for tag in [&e.source, &e.target] {
+            if let Some(id) = tag.strip_prefix("tag:").and_then(|v| v.parse::<i64>().ok()) {
+                *tag_counts.entry(id).or_default() += 1;
             }
         }
-        for &(a, b, _) in edges {
-            let dx = p[b].0 - p[a].0;
-            let dy = p[b].1 - p[a].1;
-            force[a].0 += dx * 0.012;
-            force[a].1 += dy * 0.012;
-            force[b].0 -= dx * 0.012;
-            force[b].1 -= dy * 0.012;
+    }
+    for e in data.edges.iter().filter(|e| e.edge_type == "tag-file") {
+        for (tag, file) in [(&e.source, &e.target), (&e.target, &e.source)] {
+            if let (Some(id), Some(&file)) = (
+                tag.strip_prefix("tag:").and_then(|v| v.parse::<i64>().ok()),
+                indices.get(file.as_str()),
+            ) {
+                let old = visuals[file].tag;
+                if old.is_none_or(|old| (tag_counts[&id], id) < (tag_counts[&old], old)) {
+                    visuals[file].tag = Some(id);
+                }
+            }
         }
-        let limit = 12. * (1. - step as f32 / 50.);
-        for (pos, f) in p.iter_mut().zip(force) {
-            pos.0 += f.0.clamp(-limit, limit);
-            pos.1 += f.1.clamp(-limit, limit);
+    }
+    for (i, &n) in visible.iter().enumerate() {
+        visuals[i].folder = data.nodes[n]
+            .id
+            .strip_prefix("path:")
+            .and_then(|p| std::path::Path::new(p).parent())
+            .map(|p| p.to_string_lossy().into_owned());
+        visuals[i].cluster = i;
+    }
+    // Weighted label propagation on similarity links produces communities.
+    let mut adjacency = vec![Vec::new(); visible.len()];
+    for edge in data.edges.iter().filter(|e| e.edge_type == "similarity") {
+        if let (Some(&a), Some(&b)) = (
+            indices.get(edge.source.as_str()),
+            indices.get(edge.target.as_str()),
+        ) {
+            let weight = edge_strength(&edge.edge_type, edge.weight);
+            adjacency[a].push((b, weight));
+            adjacency[b].push((a, weight));
+            visuals[a].clustered = true;
+            visuals[b].clustered = true;
         }
     }
-    let (mut min_x, mut max_x, mut min_y, mut max_y) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN);
-    for &(x, y) in &p {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
+    for _ in 0..8 {
+        let mut changed = false;
+        for i in 0..visuals.len() {
+            let mut votes: HashMap<usize, f32> = HashMap::new();
+            for &(j, weight) in &adjacency[i] {
+                *votes.entry(visuals[j].cluster).or_default() += weight;
+            }
+            if let Some((&cluster, _)) = votes
+                .iter()
+                .max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| b.cmp(a)))
+            {
+                if visuals[i].cluster != cluster {
+                    visuals[i].cluster = cluster;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
     }
-    let center = ((min_x + max_x) / 2., (min_y + max_y) / 2.);
-    let extent = (max_x - min_x).max(max_y - min_y).max(1.);
-    for (x, y) in &mut p {
-        *x = (*x - center.0) / extent * 0.88;
-        *y = (*y - center.1) / extent * 0.88;
+    let (positions, frames) = graph_layout::layout(visible.len(), &edges, settings);
+    PreparedGraph {
+        visible,
+        edges,
+        positions,
+        frames,
+        visuals,
     }
-    p
+}
+
+impl GraphPage {
+    fn node_paints(&self, cx: &App) -> Vec<NodePaint> {
+        let Some(data) = &self.data else {
+            return vec![];
+        };
+        let tag_colors: HashMap<_, _> = self
+            .tags
+            .iter()
+            .map(|t| (t.id, t.color.as_deref()))
+            .collect();
+        let mut neighbors = HashSet::new();
+        if let Some(selected) = self.selected {
+            neighbors.insert(selected);
+            for (a, b, _, _) in &self.edges {
+                if *a == selected {
+                    neighbors.insert(*b);
+                }
+                if *b == selected {
+                    neighbors.insert(*a);
+                }
+            }
+        }
+        self.visible
+            .iter()
+            .enumerate()
+            .map(|(i, &index)| {
+                let node = &data.nodes[index];
+                let visual = self.visuals.get(i).cloned().unwrap_or_default();
+                let tag = node
+                    .id
+                    .strip_prefix("tag:")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .or(visual.tag);
+                let base = match self.display.color_mode.as_str() {
+                    "tag" => tag
+                        .and_then(|id| tag_colors.get(&id).copied().flatten())
+                        .and_then(|c| super::tag_color(Some(c))),
+                    "folder" => visual.folder.as_deref().map(|f| group_color(f, cx)),
+                    "cluster" if visual.clustered => {
+                        let cluster_id = self
+                            .visible
+                            .get(visual.cluster)
+                            .and_then(|&index| data.nodes.get(index))
+                            .map(|n| n.id.as_str())
+                            .unwrap_or("");
+                        Some(group_color(cluster_id, cx))
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| super::graph_node_color(&node.node_type, cx));
+                let selected = self.selected == Some(i);
+                let dim = self.display.highlight_neighbors
+                    && self.selected.is_some()
+                    && !neighbors.contains(&i);
+                let color = if selected {
+                    cx.theme().primary
+                } else if dim {
+                    Hsla { a: 0.28, ..base }
+                } else {
+                    Hsla {
+                        a: if visual.degree <= 1 { 0.65 } else { 1.0 },
+                        ..base
+                    }
+                };
+                let diameter = self.display.node_size as f32
+                    * (0.8 + 0.28 * (visual.degree as f32).ln_1p()).min(2.8)
+                    + if selected { 3. } else { 0. };
+                NodePaint {
+                    color,
+                    diameter,
+                    outlined: self.display.color_mode == "type"
+                        && node.node_type != "tag"
+                        && !selected,
+                }
+            })
+            .collect()
+    }
+
+    fn hit_node(&self, position: Point<Pixels>) -> Option<usize> {
+        let unit = self
+            .viewport
+            .width
+            .as_f32()
+            .min(self.viewport.height.as_f32())
+            .max(1.)
+            * self.scale;
+        let x = (position.x - self.viewport_origin.x).as_f32()
+            - self.viewport.width.as_f32() / 2.
+            - self.pan.0;
+        let y = (position.y - self.viewport_origin.y).as_f32()
+            - self.viewport.height.as_f32() / 2.
+            - self.pan.1;
+        self.positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(px, py))| {
+                let distance = (px * unit - x).hypot(py * unit - y);
+                let degree = self.visuals.get(i).map_or(0, |v| v.degree);
+                let radius = (self.display.node_size as f32
+                    * (0.8 + 0.28 * (degree as f32).ln_1p()).min(2.8)
+                    / 2.)
+                    .max(9.);
+                (distance <= radius).then_some((i, distance))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+}
+
+fn node_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    menu_tag: Option<i64>,
+    menu_path: Option<String>,
+    menu_folder: bool,
+    menu_target: WeakEntity<GraphPage>,
+) -> gpui_kit::component::menu::PopupMenu {
+    if let Some(id) = menu_tag {
+        let target = menu_target.clone();
+        let include = target.clone();
+        let exclude = target.clone();
+        menu.item(
+            PopupMenuItem::new("Add to tag filters").on_click(move |_, _, cx| {
+                let _ = include.update(cx, |page, cx| page.set_filter(id, Some(false), cx));
+            }),
+        )
+        .item(
+            PopupMenuItem::new("Exclude from tag filters").on_click(move |_, _, cx| {
+                let _ = exclude.update(cx, |page, cx| page.set_filter(id, Some(true), cx));
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Show files with this tag").on_click(move |_, _, cx| {
+                let _ = target.update(cx, |_, cx| cx.emit(GraphNavigation::Tag(id)));
+            }),
+        )
+    } else if let Some(path) = menu_path.clone() {
+        let target = menu_target.clone();
+        let open_target = target.clone();
+        let open_path = path.clone();
+        let menu = menu.item(
+            PopupMenuItem::new("Open in New Tab").on_click(move |_, _, cx| {
+                let _ = open_target.update(cx, |_, cx| {
+                    cx.emit(if menu_folder {
+                        GraphNavigation::Folder(open_path.clone())
+                    } else {
+                        GraphNavigation::File(open_path.clone())
+                    });
+                });
+            }),
+        );
+        menu.item(
+            PopupMenuItem::new("Show in Finder").on_click(move |_, _, cx| {
+                let _ = target.update(cx, |page, cx| page.reveal_path(&path, cx));
+            }),
+        )
+    } else {
+        menu
+    }
 }
 
 impl Render for GraphPage {
@@ -490,42 +1206,127 @@ impl Render for GraphPage {
                 )
             })
             .collect();
-        let line_positions = positions.clone();
         let viewport = self.viewport;
         let viewport_target = cx.entity().downgrade();
         let edges = self.edges.clone();
         let selected = self.selected;
+        let paints = self.node_paints(cx);
+        let canvas_nodes = self.visible.len() > CANVAS_THRESHOLD;
+        let menu_positions = positions.clone();
+        let menu_radii: Vec<_> = paints.iter().map(|p| (p.diameter / 2.).max(9.)).collect();
+        let menu_nodes: Vec<_> = self
+            .data
+            .as_ref()
+            .map(|data| {
+                self.visible
+                    .iter()
+                    .map(|&i| {
+                        let node = &data.nodes[i];
+                        (
+                            node.id
+                                .strip_prefix("tag:")
+                                .and_then(|s| s.parse::<i64>().ok()),
+                            node.id.strip_prefix("path:").map(str::to_owned),
+                            node.node_type == "directory",
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let menu_origin = self.viewport_origin;
+        let graph_target = cx.entity().downgrade();
+        let label_indices: HashSet<_> =
+            if self.display.show_labels && self.scale >= 1.7 && canvas_nodes {
+                menu_positions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (x, y))| {
+                        *x >= 0.
+                            && *y >= 0.
+                            && *x <= viewport.width.as_f32()
+                            && *y <= viewport.height.as_f32()
+                    })
+                    .take(120)
+                    .map(|(i, _)| i)
+                    .collect()
+            } else {
+                HashSet::new()
+            };
+        let highlight = self.display.highlight_neighbors;
+        let opacity = self.display.link_opacity as f32 / 100.;
         let selected_edge = cx.theme().primary;
-        let tag_edge = Hsla {
-            a: 0.35,
-            ..cx.theme().muted_foreground
-        };
-        let edge_color = Hsla {
-            a: 0.35,
-            ..cx.theme().muted_foreground
-        };
+        let muted = cx.theme().muted_foreground;
         let graph_background = cx.theme().background;
+        let line_positions = positions.clone();
+        let canvas_paints = paints.clone();
         let lines = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
-                for (a, b, kind) in edges {
+                // Batch links by thickness and selection state into a few paths.
+                let mut paths: Vec<_> = (0..6)
+                    .map(|i| {
+                        PathBuilder::stroke(px(match i {
+                            0 => 0.7,
+                            1 => 1.,
+                            2 => 1.3,
+                            3 => 1.6,
+                            4 => 1.8,
+                            _ => 0.7,
+                        }))
+                    })
+                    .collect();
+                let mut used = [false; 6];
+                for (a, b, kind, strength) in edges {
                     let (Some(&(ax, ay)), Some(&(bx, by))) =
                         (line_positions.get(a), line_positions.get(b))
                     else {
                         continue;
                     };
-                    let mut path = PathBuilder::stroke(px(1.));
-                    path.move_to(point(bounds.origin.x + px(ax), bounds.origin.y + px(ay)));
-                    path.line_to(point(bounds.origin.x + px(bx), bounds.origin.y + px(by)));
+                    let active = highlight && (selected == Some(a) || selected == Some(b));
+                    let group = if active {
+                        4
+                    } else if highlight && selected.is_some() {
+                        5
+                    } else if kind == "similarity" {
+                        (strength * 1.5).clamp(0., 3.) as usize
+                    } else {
+                        0
+                    };
+                    paths[group].move_to(point(bounds.origin.x + px(ax), bounds.origin.y + px(ay)));
+                    paths[group].line_to(point(bounds.origin.x + px(bx), bounds.origin.y + px(by)));
+                    used[group] = true;
+                }
+                for (i, path) in paths.into_iter().enumerate() {
+                    if !used[i] {
+                        continue;
+                    }
                     if let Ok(path) = path.build() {
-                        let color = if selected == Some(a) || selected == Some(b) {
+                        let color = if i == 4 {
                             selected_edge
-                        } else if kind == "tag-file" {
-                            tag_edge
                         } else {
-                            edge_color
+                            Hsla {
+                                a: if i == 5 { opacity * 0.25 } else { opacity },
+                                ..muted
+                            }
                         };
                         window.paint_path(path, color);
+                    }
+                }
+                if canvas_nodes {
+                    for ((x, y), paint) in line_positions.iter().zip(canvas_paints) {
+                        let r = paint.diameter / 2.;
+                        if *x + r < 0.
+                            || *y + r < 0.
+                            || *x - r > viewport.width.as_f32()
+                            || *y - r > viewport.height.as_f32()
+                        {
+                            continue;
+                        }
+                        let dot = Bounds::new(
+                            point(bounds.origin.x + px(x - r), bounds.origin.y + px(y - r)),
+                            size(px(r * 2.), px(r * 2.)),
+                        );
+                        window.paint_quad(fill(dot, paint.color).corner_radii(px(r)));
                     }
                 }
             },
@@ -569,23 +1370,67 @@ impl Render for GraphPage {
                             ),
                     )
                     .content(Separator::vertical().h_5())
-                    .child(
-                        ToolbarGroup::new("graph-mode")
-                            .label("Analysis mode")
-                            .child(
-                                Button::new("mode")
-                                    .ghost()
+                    .content(
+                        ButtonGroup::new("graph-content-mode")
+                            .outline().compact().multiple(false)
+                            .children([
+                                Button::new("all-paths")
+                                    .selected(!self.tag_paths && !self.similarity)
+                                    .icon(Icon::default().path("icons/folders.svg"))
+                                    .label("All")
+                                    .tooltip("All: show the full folder tree and tag links."),
+                                Button::new("tag-paths")
+                                    .selected(self.tag_paths && !self.similarity)
+                                    .icon(Icon::default().path("icons/tags.svg"))
+                                    .label("Tag paths")
+                                    .tooltip("Tag paths: show tagged files, their folder paths and tag hierarchy."),
+                                Button::new("similarity")
+                                    .selected(self.similarity)
                                     .icon(Icon::default().path("icons/network.svg"))
-                                    .label(if self.advanced { "PageRank" } else { "Degree" })
-                                    .tooltip("Change analysis mode")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.advanced = !this.advanced;
-                                        if this.live {
-                                            this.analyze(cx);
-                                        }
+                                    .label("Similarity")
+                                    .tooltip("Similarity: link files by shared tags, giving rarer tags more weight."),
+                            ])
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if let Some(&index) = selected.first() {
+                                    let tag_paths = index == 1;
+                                    let similarity = index == 2;
+                                    if this.tag_paths != tag_paths || this.similarity != similarity {
+                                        this.tag_paths = tag_paths;
+                                        this.similarity = similarity;
+                                        this.analyze(cx);
                                         cx.notify();
-                                    })),
-                            ),
+                                    }
+                                }
+                            })),
+                    )
+                    .content(Separator::vertical().h_5())
+                    .content(
+                        ButtonGroup::new("graph-analysis-mode")
+                            .outline()
+                            .compact()
+                            .multiple(false)
+                            .children([
+                                Button::new("degree-mode")
+                                    .selected(!self.advanced)
+                                    .icon(Icon::default().path("icons/network.svg"))
+                                    .accessibility_label("Degree")
+                                    .tooltip("Degree: rank nodes by the total weight of their direct connections."),
+                                Button::new("pagerank-mode")
+                                    .selected(self.advanced)
+                                    .icon(Icon::default().path("icons/pagerank.svg"))
+                                    .accessibility_label("PageRank")
+                                    .tooltip("PageRank: rank nodes by incoming links, giving more weight to links from important nodes."),
+                            ])
+                            .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
+                                if let Some(&index) = selected.first() {
+                                    let advanced = index == 1;
+                                    if this.advanced != advanced {
+                                        this.advanced = advanced;
+                                        this.analyze(cx);
+                                        cx.notify();
+                                    }
+                                }
+                            })),
                     )
                     .content(Separator::vertical().h_5())
                     .child(
@@ -619,7 +1464,22 @@ impl Render for GraphPage {
                                         cx.notify();
                                     })),
                             ),
-                    ),
+                    )
+                    .content(Separator::vertical().h_5())
+                    .content(Button::new("replay-layout")
+                        .ghost().icon(Icon::default().path("icons/activity.svg"))
+                        .accessibility_label("Replay layout animation")
+                        .tooltip("Replay layout animation")
+                        .disabled(self.layout_frames.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| this.replay_layout(cx))))
+                    .content(Separator::vertical().h_5())
+                    .content(Button::new("graph-settings")
+                        .ghost().icon(Icon::default().path("icons/settings.svg"))
+                        .accessibility_label("Graph settings").tooltip("Graph settings")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let _ = this;
+                            super::graph_settings::open(cx.entity().downgrade(), window, cx);
+                        }))),
                 cx,
             ))
             .child(
@@ -633,17 +1493,10 @@ impl Render for GraphPage {
                     .p_4()
                     .pb_0()
                     .when_some(self.status.clone(), |el, s| el.child(s))
-                    .child(
-                        div()
-                            .flex()
-                            .when(narrow, |el| el.flex_col())
-                            .flex_1()
-                            .min_h_0()
-                            .gap_3()
-                            .child(
-                                div()
+                    .child({
+                        let filters = div()
                                     .id("graph-filters")
-                                    .when(!narrow, |el| el.w(px(160.)).flex_shrink_0())
+                                    .w_full()
                                     .when(narrow, |el| el.w_full().max_h(px(150.)))
                                     .overflow_y_scroll()
                                     .flex()
@@ -661,18 +1514,18 @@ impl Render for GraphPage {
                                                     .into_any_element()
                                             },
                                         ),
-                                    ),
-                            )
-                            .child(
-                                div()
+                                    );
+                        let graph = div()
                                     .on_children_prepainted(move |bounds, _, cx| {
-                                        if let Some(bounds) = bounds.first() && bounds.size != viewport {
+                                        if let Some(bounds) = bounds.first() {
                                             let size = bounds.size;
+                                            let origin = bounds.origin;
                                             let target = viewport_target.clone();
                                             cx.defer(move |cx| {
                                                 let _ = target.update(cx, |page, cx| {
-                                                    if page.viewport != size {
+                                                    if page.viewport != size || page.viewport_origin != origin {
                                                         page.viewport = size;
+                                                        page.viewport_origin = origin;
                                                         cx.notify();
                                                     }
                                                 });
@@ -686,13 +1539,36 @@ impl Render for GraphPage {
                                     .min_h_0()
                                     .overflow_hidden()
                                     .on_mouse_down(MouseButton::Left, cx.listener(|this, event: &MouseDownEvent, _, _| {
-                                        this.drag = Some(GraphDrag::Pan { start: event.position, pan: this.pan });
+                                        if this.visible.len() > CANVAS_THRESHOLD && let Some(index) = this.hit_node(event.position) {
+                                            this.begin_node_drag(index, event.position);
+                                        } else {
+                                            this.drag = Some(GraphDrag::Pan { start: event.position, pan: this.pan });
+                                        }
                                     }))
                                     .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                                         if event.dragging() { this.drag_graph(event.position, cx); }
+                                        else if this.visible.len() > CANVAS_THRESHOLD {
+                                            let hovered = this.hit_node(event.position);
+                                            if this.hovered != hovered { this.hovered = hovered; cx.notify(); }
+                                        }
                                     }))
-                                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
-                                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.drag = None))
+                                    .on_mouse_exit(cx.listener(|this, _, _, cx| {
+                                        if this.hovered.take().is_some() { cx.notify(); }
+                                    }))
+                                    .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                        if this.visible.len() > CANVAS_THRESHOLD && let Some(index) = this.hit_node(event.position()) {
+                                            if event.click_count() == 2 {
+                                                let path = this.visible.get(index).and_then(|&i| this.data.as_ref()?.nodes.get(i))
+                                                    .filter(|n| n.node_type == "file")
+                                                    .and_then(|n| n.id.strip_prefix("path:")).map(str::to_owned);
+                                                if let Some(path) = path { this.open_file(&path, cx); }
+                                            } else { this.select_node(index, cx); }
+                                        } else {
+                                            this.clear_selection(cx);
+                                        }
+                                    }))
+                                    .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_drag(cx)))
+                                    .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| this.finish_drag(cx)))
                                     .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
                                         let delta = event.delta.pixel_delta(window.line_height()).y.as_f32();
                                         if delta != 0. { this.zoom((delta / 500.).clamp(-0.2, 0.2), cx); }
@@ -705,40 +1581,33 @@ impl Render for GraphPage {
                                             .bg(graph_background)
                                             .child(lines)
                                             .when_some(self.data.as_ref(), |el, data| {
-                                                el.children(self.visible.iter().enumerate().map(
+                                                el.children(self.visible.iter().enumerate()
+                                                    .filter(|(i, _)| !canvas_nodes || self.hovered == Some(*i)
+                                                        || self.selected == Some(*i)
+                                                        || label_indices.contains(i))
+                                                    .map(
                                                     |(i, &node_idx)| {
                                                         let node = &data.nodes[node_idx];
                                                         let (x, y) = positions[i];
                                                         let label = node.label.clone();
-                                                        let color = if self.selected == Some(i) {
-                                                            cx.theme().primary
-                                                        } else if node.node_type == "tag" {
-                                                            node.id
-                                                                .strip_prefix("tag:")
-                                                                .and_then(|id| {
-                                                                    id.parse::<i64>().ok()
-                                                                })
-                                                                .and_then(|id| {
-                                                                    self.tags
-                                                                        .iter()
-                                                                        .find(|tag| tag.id == id)
-                                                                })
-                                                                .and_then(|tag| {
-                                                                    super::tag_color(
-                                                                        tag.color.as_deref(),
-                                                                    )
-                                                                })
-                                                                .unwrap_or(
-                                                                    cx.theme().muted_foreground,
-                                                                )
-                                                        } else {
-                                                            cx.theme().foreground
-                                                        };
-                                                        let diameter = if self.selected == Some(i) {
-                                                            14.
-                                                        } else {
-                                                            9.
-                                                        };
+                                                        let preview_path = matches!(node.node_type.as_str(), "file" | "symlink")
+                                                            .then(|| node.id.strip_prefix("path:").map(str::to_owned))
+                                                            .flatten();
+                                                        let preview_core = self.core.clone();
+                                                        let open_path = preview_path.clone();
+                                                        let menu_path = node.id.strip_prefix("path:").map(str::to_owned);
+                                                        let menu_tag = (node.node_type == "tag")
+                                                            .then(|| node.id.strip_prefix("tag:")?.parse::<i64>().ok())
+                                                            .flatten();
+                                                        let menu_folder = node.node_type == "directory";
+                                                        let menu_target = cx.entity().downgrade();
+                                                        let paint = paints[i];
+                                                        let color = paint.color;
+                                                        let outlined = paint.outlined;
+                                                        let outline_color = cx.theme().muted_foreground;
+                                                        let diameter = paint.diameter;
+                                                        let show_label = self.display.show_labels && self.scale >= 1.7
+                                                            && (!canvas_nodes || label_indices.contains(&i));
                                                         div()
                                                     .id(("graph-node", i))
                                                     .test_support()
@@ -752,31 +1621,87 @@ impl Render for GraphPage {
                                                     .justify_center()
                                                     .cursor_pointer()
                                                     .on_mouse_down(MouseButton::Left, cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                                        this.drag = Some(GraphDrag::Node { index: i, start: event.position, position: this.positions[i] });
+                                                        this.begin_node_drag(i, event.position);
                                                         cx.stop_propagation();
                                                     }))
                                                     .tooltip(move |window, cx| {
-                                                        gpui_kit::component::tooltip::Tooltip::new(
-                                                            label.clone(),
-                                                        )
-                                                        .build(window, cx)
+                                                        if let (Some(path), Some(core)) =
+                                                            (preview_path.clone(), preview_core.clone())
+                                                        {
+                                                            cx.new(|cx| super::local_graph::GraphPreview::new(
+                                                                label.clone(), path, core, cx,
+                                                            )).into()
+                                                        } else {
+                                                            gpui_kit::component::tooltip::Tooltip::new(label.clone())
+                                                                .build(window, cx)
+                                                        }
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.select_node(i, cx);
+                                                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if event.click_count() == 2 && !event.modifiers().modified() {
+                                                            if let Some(path) = &open_path {
+                                                                this.open_file(path, cx);
+                                                            }
+                                                        } else {
+                                                            this.select_node(i, cx);
+                                                        }
                                                     }))
+                                                    .context_menu(move |menu, _, _| node_menu(
+                                                        menu, menu_tag, menu_path.clone(), menu_folder, menu_target.clone()
+                                                    ))
                                                     .child(
                                                         div()
                                                             .w(px(diameter))
                                                             .h(px(diameter))
                                                             .rounded_full()
+                                                            .when(outlined, |el| el.border_1().border_color(outline_color))
                                                             .bg(color),
                                                     )
+                                                    .when(show_label, |el| el.child(
+                                                        div().absolute().left(px(22. + diameter / 2.)).top(px(2.))
+                                                            .text_xs().text_color(cx.theme().foreground)
+                                                            .child(node.label.clone())
+                                                    ))
                                                     },
                                                 ))
                                             }),
-                                    ),
-                            ),
-                    ),
+                                    )
+                                    .context_menu(move |menu, window, _| {
+                                        if !canvas_nodes { return menu; }
+                                        let p = window.mouse_position();
+                                        let x = (p.x - menu_origin.x).as_f32();
+                                        let y = (p.y - menu_origin.y).as_f32();
+                                        let hit = menu_positions.iter().enumerate().filter_map(|(i, &(nx, ny))| {
+                                            let d = (nx - x).hypot(ny - y);
+                                            (d <= menu_radii[i]).then_some((i, d))
+                                        }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
+                                        if let Some((tag, path, folder)) = hit.and_then(|i| menu_nodes.get(i)) {
+                                            node_menu(menu, *tag, path.clone(), *folder, graph_target.clone())
+                                        } else { menu }
+                                    });
+                        if narrow {
+                            div().flex().flex_col().flex_1().min_h_0().gap_3()
+                                .child(filters).child(graph).into_any_element()
+                        } else {
+                            div().flex_1().min_h_0().min_w_0().child(
+                                h_resizable(("graph-content-split", self.filter_split.revision()))
+                                    .on_resize({
+                                        let target = cx.entity().downgrade();
+                                        move |state, _, cx| {
+                                            if let Some(&width) = state.read(cx).sizes().first() {
+                                                let _ = target.update(cx, |page, cx| {
+                                                    page.filter_split.record(width);
+                                                    cx.notify();
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .child(resizable_panel().size(px(self.filter_split.width()))
+                                        .size_range(px(140.)..px(420.)).fixed().child(filters))
+                                    .child(resizable_panel().child(graph)),
+                            ).into_any_element()
+                        }
+                    }),
             )
     }
 }
@@ -786,6 +1711,177 @@ mod ui_tests {
     use super::{Arc, GraphData, GraphPage, MagnetCore};
     use gpui_kit::{AppContext, TestAppContext, component::Root, test::TestWindowExt};
     use magnet_core::{models::graph::GraphNode, paths::CorePaths};
+
+    #[gpui_kit::test]
+    fn resting_nodes_do_not_jitter_and_drag_settles(cx: &mut TestAppContext) {
+        let settings = magnet_core::models::settings::GraphDisplaySettings::default();
+        let anchors = vec![(0., 0.), (0.2, 0.)];
+        let mut positions = anchors.clone();
+        let mut velocities = vec![(0., 0.); 2];
+        let edges = vec![(0, 1, "similarity".into(), 1.)];
+        for _ in 0..10 {
+            assert!(!super::graph_layout::deform(
+                &mut positions,
+                &mut velocities,
+                &anchors,
+                &edges,
+                &settings,
+                None
+            ));
+        }
+        assert_eq!(positions, anchors);
+        positions[0].0 = 0.1;
+        super::graph_layout::deform(
+            &mut positions,
+            &mut velocities,
+            &anchors,
+            &edges,
+            &settings,
+            Some(0),
+        );
+        assert_eq!(positions[0].0, 0.1);
+        assert!(positions[1].0 > anchors[1].0);
+        for _ in 0..500 {
+            if !super::graph_layout::deform(
+                &mut positions,
+                &mut velocities,
+                &anchors,
+                &edges,
+                &settings,
+                None,
+            ) {
+                break;
+            }
+        }
+        assert_eq!(positions, anchors);
+        cx.update(gpui_kit::init);
+    }
+
+    #[gpui_kit::test]
+    fn layout_transition_finishes_at_target(cx: &mut TestAppContext) {
+        let frames = vec![vec![(0., 0.)], vec![(0.5, 0.25)], vec![(1., 0.5)]];
+        let transition = super::LayoutTransition::new(frames, 100).unwrap();
+        let mut positions = vec![(0., 0.)];
+        assert_eq!(transition.duration, std::time::Duration::from_secs(1));
+        assert!(transition.advance_elapsed(&mut positions, transition.duration));
+        assert_eq!(positions, vec![(1., 0.5)]);
+        let slow = super::LayoutTransition::new(vec![vec![(0., 0.)], vec![(1., 1.)]], 10).unwrap();
+        assert_eq!(slow.duration, std::time::Duration::from_secs(3));
+        cx.update(gpui_kit::init);
+    }
+
+    #[gpui_kit::test]
+    fn graph_settings_save_and_limit_links(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let core = Arc::new(
+            MagnetCore::open_with_paths(CorePaths::from_data_dir(temp.path().join("data")))
+                .unwrap(),
+        );
+        core.configure_initial_library("Graph settings", vault.to_str().unwrap())
+            .unwrap();
+        for i in 0..5 {
+            let path = vault.join(format!("{i}.txt"));
+            std::fs::write(&path, "test").unwrap();
+            core.add_tag_to_file(path.to_str().unwrap(), "Shared", None, None)
+                .unwrap();
+        }
+        let mut settings = core.get_settings().unwrap();
+        settings.graph_display.max_connections = 1;
+        core.update_settings(&settings).unwrap();
+        let graph = core
+            .analyze_similarity_graph(None, false, &[], &[])
+            .unwrap();
+        let mut degrees = std::collections::HashMap::new();
+        for edge in graph.edges.iter().filter(|e| e.edge_type == "similarity") {
+            *degrees.entry(&edge.source).or_insert(0) += 1;
+            *degrees.entry(&edge.target).or_insert(0) += 1;
+        }
+        assert!(!degrees.is_empty());
+        assert!(degrees.values().all(|&d| d <= 1));
+        cx.update(gpui_kit::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|cx| {
+                let mut page = GraphPage::new(Some(core.clone()), window, cx);
+                page.refresh(cx);
+                page
+            });
+            Root::new(page, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click("graph-settings", cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.click(("graph-plus", 0usize), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            core.get_settings().unwrap().graph_display.node_size,
+            settings.graph_display.node_size + 1
+        );
+    }
+
+    #[gpui_kit::test]
+    fn graph_forces_move_neighbors_of_pinned_node(cx: &mut TestAppContext) {
+        let mut settings = magnet_core::models::settings::GraphDisplaySettings::default();
+        settings.repulsion = 0;
+        settings.center_force = 0;
+        settings.link_strength = 100;
+        let mut positions = vec![(0., 0.), (0.9, 0.)];
+        let mut velocity = vec![(0., 0.); 2];
+        let edges = vec![(0, 1, "similarity".into(), 1.)];
+        super::graph_layout::step(
+            &mut positions,
+            &mut velocity,
+            &edges,
+            &settings,
+            None,
+            Some(0),
+        );
+        assert_eq!(positions[0], (0., 0.));
+        assert!(positions[1].0 < 0.9);
+        cx.update(gpui_kit::init);
+    }
+
+    #[gpui_kit::test]
+    fn similarity_prefers_rare_tags(cx: &mut TestAppContext) {
+        let temp = tempfile::tempdir().unwrap();
+        let vault = temp.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let core = MagnetCore::open_with_paths(CorePaths::from_data_dir(temp.path().join("data")))
+            .unwrap();
+        core.configure_initial_library("Similarity", vault.to_str().unwrap())
+            .unwrap();
+        for i in 0..12 {
+            let path = vault.join(format!("{i}.txt"));
+            std::fs::write(&path, "test").unwrap();
+            let path = path.to_str().unwrap();
+            core.add_tag_to_file(path, "Common", None, None).unwrap();
+            if i == 0 {
+                core.add_tag_to_file(path, "Rare", None, None).unwrap();
+            }
+        }
+        let rare = vault.join("rare.txt");
+        std::fs::write(&rare, "test").unwrap();
+        core.add_tag_to_file(rare.to_str().unwrap(), "Rare", None, None)
+            .unwrap();
+        let center = vault.join("0.txt");
+        let local = core.local_graph(center.to_str().unwrap()).unwrap();
+        let score = |name: &str| local.nodes.iter().find(|n| n.label == name).unwrap().weight;
+        assert!(score("rare.txt") > score("1.txt"));
+        let global = core
+            .analyze_similarity_graph(None, false, &[], &[])
+            .unwrap();
+        assert_eq!(global.analysis_mode, "similarity");
+        assert!(
+            global
+                .edges
+                .iter()
+                .any(|e| e.edge_type == "similarity" && e.weight > 0)
+        );
+        let ranked = core.analyze_similarity_graph(None, true, &[], &[]).unwrap();
+        assert_eq!(ranked.analysis_mode, "similarity-pagerank");
+        cx.update(gpui_kit::init);
+    }
 
     #[gpui_kit::test]
     fn graph_tag_tree_and_exclusion(cx: &mut TestAppContext) {
@@ -813,6 +1909,23 @@ mod ui_tests {
             .unwrap();
         assert!(data.nodes.iter().any(|n| n.label == "a.txt"));
         assert!(!data.nodes.iter().any(|n| n.label == "b.txt"));
+        let paths = core
+            .analyze_tag_paths_graph(None, false, &[child.id], &[])
+            .unwrap();
+        assert_eq!(paths.analysis_mode, "tag-paths");
+        assert!(paths.nodes.iter().any(|n| n.label == "b.txt"));
+        assert!(!paths.nodes.iter().any(|n| n.label == "a.txt"));
+        assert!(
+            paths
+                .nodes
+                .iter()
+                .any(|n| n.id == format!("tag:{}", parent.id))
+        );
+        assert!(paths.edges.iter().any(|e| e.edge_type == "tag-hierarchy"));
+        assert!(paths.edges.iter().any(|e| e.edge_type == "tag-file"));
+        assert!(paths.edges.iter().any(|e| e.edge_type == "path"));
+        let ranked = core.analyze_tag_paths_graph(None, true, &[], &[]).unwrap();
+        assert_eq!(ranked.analysis_mode, "tag-paths-pagerank");
         cx.update(gpui_kit::init);
         let (root, cx) = cx.add_window_view(|window, cx| {
             let page = cx.new(|cx| {
