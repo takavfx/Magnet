@@ -7,7 +7,11 @@ use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants},
     label::Label,
     menu::{ContextMenuExt, PopupMenuItem},
+    popover::Popover,
+    resizable::{h_resizable, resizable_panel, v_resizable},
+    scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode},
     separator::Separator,
+    slider::{Slider, SliderEvent, SliderState},
     toolbar::{Toolbar, ToolbarGroup},
 };
 use gpui_kit::gpui::*;
@@ -35,14 +39,62 @@ pub(crate) enum BrowserView {
     Gallery,
 }
 
+impl BrowserView {
+    pub(crate) const ALL: [Self; 3] = [Self::Icons, Self::List, Self::Gallery];
+
+    pub(crate) fn setting(self) -> &'static str {
+        match self {
+            Self::Icons => "icons",
+            Self::List => "list",
+            Self::Gallery => "gallery",
+        }
+    }
+
+    pub(crate) fn from_setting(value: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|view| view.setting() == value)
+            .unwrap_or(Self::List)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Icons => "Icons",
+            Self::List => "List",
+            Self::Gallery => "Gallery",
+        }
+    }
+
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::Icons => "icons/view-grid.svg",
+            Self::List => "icons/view-list.svg",
+            Self::Gallery => "icons/view-gallery.svg",
+        }
+    }
+}
+
 struct RelinkPlan {
     destination: PathBuf,
     total: usize,
     pairs: Vec<(i64, String)>,
 }
 
+#[derive(PartialEq, Eq)]
+struct BrowserScope {
+    db: PathBuf,
+    root: Option<PathBuf>,
+    location: Option<String>,
+    query: String,
+    included: Vec<i64>,
+    excluded: Vec<i64>,
+    include_subfolders: bool,
+}
+
 pub struct BrowserPage {
     core: Option<Arc<MagnetCore>>,
+    inspector_only: bool,
+    related_only: bool,
     current: Option<String>,
     last_root: Option<std::path::PathBuf>,
     last_db: Option<std::path::PathBuf>,
@@ -52,6 +104,7 @@ pub struct BrowserPage {
     selected: Vec<String>,
     pending_selection: Option<String>,
     restored_selection: Vec<String>,
+    selection_scope: Option<BrowserScope>,
     selection_anchor: Option<String>,
     keyboard_cursor: Option<String>,
     file_focus: FocusHandle,
@@ -66,25 +119,37 @@ pub struct BrowserPage {
     excluded_tags: Vec<i64>,
     closed_tags: HashSet<i64>,
     show_tag_sidebar: bool,
+    include_subfolders: bool,
+    thumbnail_size: f32,
+    thumbnail_slider: Entity<SliderState>,
+    _thumbnail_subscription: Subscription,
+    filter_split: crate::filter_split::FilterSplit,
     narrow_sidebar_open: bool,
     search: Entity<InputState>,
     _search_subscription: Subscription,
     path_input: Entity<InputState>,
     _path_subscription: Subscription,
     editing_path: bool,
+    crumb_menu: Option<usize>,
+    crumb_hover_generation: u64,
+    crumb_folders: Vec<FileEntry>,
+    crumb_scroll: ScrollHandle,
     path_error: Option<String>,
     query: String,
     error: Option<String>,
     scan: Option<ScanJob>,
     scan_error: Option<String>,
+    scan_blink: bool,
     pending_images: u64,
     refresh_generation: u64,
     detail_generation: u64,
     local_graph: Option<GraphData>,
     graph_positions: Vec<(f32, f32)>,
+    graph_viewport_side: Pixels,
     graph_loading: bool,
     graph_focus: Option<String>,
     graph_generation: u64,
+    local_click_generation: u64,
     graph_error: Option<String>,
     loading: bool,
     missing: Vec<MissingFile>,
@@ -96,12 +161,38 @@ pub struct BrowserPage {
 }
 
 pub(super) struct OpenFileInTab(pub String);
-pub(crate) struct OpenBrowserTab;
+pub(super) struct LocalGraphFilter {
+    pub id: i64,
+    pub exclude: bool,
+}
 
 impl EventEmitter<OpenFileInTab> for BrowserPage {}
-impl EventEmitter<OpenBrowserTab> for BrowserPage {}
+impl EventEmitter<LocalGraphFilter> for BrowserPage {}
 
 impl BrowserPage {
+    pub(crate) fn filter_width(&self) -> f32 {
+        self.filter_split.width()
+    }
+
+    pub(crate) fn restore_filter_width(&mut self, width: Option<f32>, cx: &mut Context<Self>) {
+        self.filter_split.restore(width);
+        cx.notify();
+    }
+
+    pub(super) fn request_local_graph_filter(
+        &mut self,
+        id: i64,
+        exclude: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inspector_only {
+            cx.emit(LocalGraphFilter { id, exclude });
+        } else {
+            self.show_tag_sidebar = true;
+            self.set_tag_filter(id, exclude, cx);
+        }
+    }
+
     pub(crate) fn saved_tab(&self, id: u64) -> crate::workspace_state::BrowserTabState {
         let mut closed_tags: Vec<_> = self.closed_tags.iter().copied().collect();
         closed_tags.sort_unstable();
@@ -115,6 +206,9 @@ impl BrowserPage {
             selected: self.selected.clone(),
             closed_tags,
             show_tag_sidebar: self.show_tag_sidebar,
+            filter_width: Some(self.filter_split.width()),
+            include_subfolders: self.include_subfolders,
+            thumbnail_size: Some(self.thumbnail_size),
         }
     }
 
@@ -138,6 +232,10 @@ impl BrowserPage {
         self.excluded_tags = state.excluded.clone();
         self.closed_tags = state.closed_tags.iter().copied().collect();
         self.show_tag_sidebar = state.show_tag_sidebar;
+        self.include_subfolders = state.include_subfolders;
+        self.thumbnail_size = state.thumbnail_size.filter(|v| v.is_finite()).unwrap_or(68.).clamp(48., 256.);
+        self.thumbnail_slider.update(cx, |slider, cx| slider.set_value(self.thumbnail_size, window, cx));
+        self.filter_split.restore(state.filter_width);
         self.search.update(cx, |input, cx| {
             input.set_value(self.query.clone(), window, cx)
         });
@@ -186,6 +284,8 @@ impl BrowserPage {
         };
         let target = cx.entity().downgrade();
         let menu_target = target.clone();
+        let core = self.core.clone();
+        let nodes = self.tag_tree.clone();
         div()
             .id(("sidebar-tag-row", id as u64))
             .role(Role::Button)
@@ -193,7 +293,7 @@ impl BrowserPage {
             .test_support()
             .flex()
             .items_center()
-            .h_8()
+            .h(super::TAG_TREE_ROW_HEIGHT)
             .rounded_md()
             .cursor_pointer()
             .pl(px(8. + 16. * node.depth as f32))
@@ -222,6 +322,9 @@ impl BrowserPage {
                 let include = menu_target.clone();
                 let exclude = menu_target.clone();
                 let clear = menu_target.clone();
+                let created = menu_target.clone();
+                let collapse = menu_target.clone();
+                let expand = menu_target.clone();
                 menu.item(PopupMenuItem::new("Include tag").on_click(move |_, _, cx| {
                     let _ = include.update(cx, |page, cx| page.set_tag_filter(id, false, cx));
                 }))
@@ -233,13 +336,52 @@ impl BrowserPage {
                         let _ = clear.update(cx, |page, cx| page.clear_tag_filter(id, cx));
                     }),
                 )
+                .separator()
+                .item(PopupMenuItem::new("Edit tag").on_click(move |_, window, cx| {
+                    if let Some(root) = crate::app::app_entity(window, cx) {
+                        root.update(cx, |root, cx| root.edit_tag(id, window, cx));
+                    }
+                }))
+                .item(PopupMenuItem::new("Add child tag…").on_click({
+                    let core = core.clone();
+                    let nodes = nodes.clone();
+                    move |_, window, cx| {
+                        if let Some(core) = core.clone() {
+                            let created = created.clone();
+                            super::tags::CreateTag::open(
+                                core, nodes.clone(), Some(id), String::new(),
+                                move |_, _, cx| {
+                                    let _ = created.update(cx, |page, cx| {
+                                        page.refresh_tag_metadata(cx);
+                                        page.refresh(cx);
+                                    });
+                                },
+                                window, cx,
+                            );
+                        }
+                    }
+                }))
+                .separator()
+                .item(PopupMenuItem::new("Collapse all").on_click(move |_, _, cx| {
+                    let _ = collapse.update(cx, |page, cx| {
+                        page.closed_tags = page.tag_tree.iter()
+                            .filter(|node| node.has_children).map(|node| node.tag.id).collect();
+                        cx.notify();
+                    });
+                }))
+                .item(PopupMenuItem::new("Expand all").on_click(move |_, _, cx| {
+                    let _ = expand.update(cx, |page, cx| {
+                        page.closed_tags.clear();
+                        cx.notify();
+                    });
+                }))
             })
     }
 
     fn render_tag_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("browser-tag-sidebar")
-            .w(px(190.))
+            .w_full()
             .h_full()
             .flex_shrink_0()
             .min_h_0()
@@ -332,14 +474,14 @@ impl BrowserPage {
         } else {
             format!("{} selected", self.selected.len())
         };
-        let right = if self.showing_missing {
+        let right = if self.loading {
+            "Loading…".into()
+        } else if self.showing_missing {
             format!("{} missing", self.missing.len())
         } else if self.pending_images > 0 {
             format!("{} images pending", self.pending_images)
-        } else if let Some(scan) = &self.scan {
-            format!("Scan: {:?}", scan.status)
         } else {
-            "Ready".into()
+            String::new()
         };
         (left, right)
     }
@@ -402,6 +544,14 @@ impl BrowserPage {
         Self::with_mode(core, window, cx, false)
     }
 
+    pub(crate) fn new_related(core: Option<Arc<MagnetCore>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut page = Self::with_mode(core, window, cx, false);
+        page.related_only = true;
+        page.show_tag_sidebar = false;
+        page.view = BrowserView::Icons;
+        page
+    }
+
     pub(crate) fn new_inspector(
         core: Option<Arc<MagnetCore>>,
         window: &mut Window,
@@ -416,7 +566,19 @@ impl BrowserPage {
         cx: &mut Context<Self>,
         inspector_only: bool,
     ) -> Self {
+        let view = core
+            .as_ref()
+            .and_then(|core| core.get_settings().ok())
+            .map(|settings| BrowserView::from_setting(&settings.default_browser_view))
+            .unwrap_or(BrowserView::List);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search file names"));
+        let thumbnail_slider = cx.new(|_| SliderState::new().min(48.).max(256.).step(4.).default_value(68.));
+        let thumbnail_subscription = cx.subscribe(&thumbnail_slider, |page: &mut Self, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Change(value) = event {
+                page.thumbnail_size = value.end();
+                cx.notify();
+            }
+        });
         let search_subscription = cx.subscribe(&search, |_: &mut Self, input, event, cx| {
             if matches!(event, InputEvent::Change) {
                 let query = input.read(cx).value().to_string();
@@ -451,6 +613,8 @@ impl BrowserPage {
         );
         let mut page = Self {
             core,
+            inspector_only,
+            related_only: false,
             current: None,
             last_root: None,
             last_db: None,
@@ -460,6 +624,7 @@ impl BrowserPage {
             selected: vec![],
             pending_selection: None,
             restored_selection: Vec::new(),
+            selection_scope: None,
             selection_anchor: None,
             keyboard_cursor: None,
             file_focus: cx.focus_handle(),
@@ -474,31 +639,43 @@ impl BrowserPage {
             excluded_tags: vec![],
             closed_tags: HashSet::new(),
             show_tag_sidebar: true,
+            include_subfolders: false,
+            thumbnail_size: 68.,
+            thumbnail_slider,
+            _thumbnail_subscription: thumbnail_subscription,
+            filter_split: crate::filter_split::FilterSplit::new(190.),
             narrow_sidebar_open: false,
             search,
             _search_subscription: search_subscription,
             path_input,
             _path_subscription: path_subscription,
             editing_path: false,
+            crumb_menu: None,
+            crumb_hover_generation: 0,
+            crumb_folders: Vec::new(),
+            crumb_scroll: ScrollHandle::new(),
             path_error: None,
             query: String::new(),
             error: None,
             scan: None,
             scan_error: None,
+            scan_blink: true,
             pending_images: 0,
             refresh_generation: 0,
             detail_generation: 0,
             local_graph: None,
             graph_positions: vec![],
+            graph_viewport_side: px(0.),
             graph_loading: false,
             graph_focus: None,
             graph_generation: 0,
+            local_click_generation: 0,
             graph_error: None,
             loading: false,
             missing: Vec::new(),
             showing_missing: false,
             missing_db: None,
-            view: BrowserView::List,
+            view,
             expanded_missing: None,
             relink_plan: None,
         };
@@ -508,12 +685,22 @@ impl BrowserPage {
         page.refresh(cx);
         let executor = cx.background_executor().clone();
         cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
-                executor.timer(std::time::Duration::from_secs(1)).await;
+                executor.timer(std::time::Duration::from_millis(500)).await;
+                tick = tick.wrapping_add(1);
                 if this
                     .update(cx, |this, cx| {
-                        this.poll_scan(cx);
-                        this.reload_local_graph(cx);
+                        if this.scan.as_ref().is_some_and(|scan| scan.status.is_active()) {
+                            this.scan_blink = !this.scan_blink;
+                            cx.notify();
+                        } else {
+                            this.scan_blink = true;
+                        }
+                        if tick % 2 == 0 {
+                            this.poll_scan(cx);
+                            this.reload_local_graph(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -565,11 +752,23 @@ impl BrowserPage {
         self.refresh_generation += 1;
         self.detail_generation += 1;
         let generation = self.refresh_generation;
-        self.selected.clear();
-        self.pending_selection = None;
-        self.restored_selection.clear();
-        self.selection_anchor = None;
-        self.keyboard_cursor = None;
+        let scope = BrowserScope {
+            db,
+            root: root.clone(),
+            location: self.current.clone(),
+            query: self.query.clone(),
+            included: self.filter.clone(),
+            excluded: self.excluded_tags.clone(),
+            include_subfolders: self.include_subfolders,
+        };
+        if self.selection_scope.as_ref() != Some(&scope) {
+            self.selected.clear();
+            self.pending_selection = None;
+            self.restored_selection.clear();
+            self.selection_anchor = None;
+            self.keyboard_cursor = None;
+            self.selection_scope = Some(scope);
+        }
         self.graph_generation += 1;
         self.local_graph = None;
         self.graph_positions.clear();
@@ -586,11 +785,16 @@ impl BrowserPage {
         let query = self.query.clone();
         let filter = self.filter.clone();
         let excluded = self.excluded_tags.clone();
+        let include_subfolders = self.include_subfolders;
         let task = cx.background_executor().spawn(async move {
             let tree = core.build_tag_tree()?;
             let tags: Vec<_> = tree.iter().map(|node| node.tag.clone()).collect();
             let entries = if root.is_none() {
                 Vec::new()
+            } else if include_subfolders {
+                core.browse_subfolders(
+                    path.as_deref(), Some(&query), &filter, &excluded, TagFilterMode::And,
+                )?
             } else if !query.trim().is_empty() || !filter.is_empty() || !excluded.is_empty() {
                 core.search_index_excluding(
                     path.as_deref(),
@@ -616,10 +820,14 @@ impl BrowserPage {
                         this.tags = tags;
                         this.tag_tree = tree;
                         this.entries = entries;
+                        this.selected
+                            .retain(|path| this.entries.iter().any(|entry| &entry.path == path));
                         if let Some(path) = this.pending_selection.take()
                             && this.entries.iter().any(|entry| entry.path == path)
                         {
-                            this.select(path, Modifiers::default(), cx);
+                            this.selected = vec![path];
+                            this.selection_anchor = this.selected.first().cloned();
+                            this.keyboard_cursor = this.selected.last().cloned();
                         }
                         if !this.restored_selection.is_empty() {
                             let paths = std::mem::take(&mut this.restored_selection);
@@ -629,6 +837,9 @@ impl BrowserPage {
                                 .collect();
                             this.selection_anchor = this.selected.first().cloned();
                             this.keyboard_cursor = this.selected.last().cloned();
+                        }
+                        if !this.selected.is_empty() {
+                            this.scroll_gallery_to_selection();
                             this.update_detail(cx);
                         }
                     }
@@ -692,6 +903,16 @@ impl BrowserPage {
         )
     }
 
+    pub(crate) fn scan_indicator(&self) -> (bool, bool, bool, Option<String>) {
+        let active = self.scan.as_ref().is_some_and(|scan| scan.status.is_active());
+        let failed = self.scan.as_ref().is_some_and(|scan| scan.status == magnet_core::jobs::ScanStatus::Failed);
+        let error = self.scan_error.clone().or_else(|| {
+            failed.then(|| self.scan.as_ref().and_then(|scan| scan.error_message.clone())
+                .unwrap_or_else(|| "Scan failed".into()))
+        });
+        (active, failed || self.scan_error.is_some(), self.scan_blink, error)
+    }
+
     pub(crate) fn start_scan(&mut self, cx: &mut Context<Self>) {
         let Some(core) = &self.core else { return };
         self.scan_error = core.start_scan().err().map(|e| e.to_string());
@@ -743,12 +964,81 @@ impl BrowserPage {
     }
 
     fn navigate(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.crumb_menu = None;
+        self.crumb_hover_generation += 1;
         if self.current != path {
             self.back.push(self.current.clone());
             self.current = path;
             self.forward.clear();
             self.refresh(cx);
         }
+    }
+
+    fn hover_crumb(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.crumb_hover_generation += 1;
+        let generation = self.crumb_hover_generation;
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            timer
+                .timer(std::time::Duration::from_millis(if index.is_some() {
+                    350
+                } else {
+                    250
+                }))
+                .await;
+            let _ = this.update(cx, |page, cx| {
+                if page.crumb_hover_generation != generation {
+                    return;
+                }
+                let Some(index) = index else {
+                    page.crumb_menu = None;
+                    cx.notify();
+                    return;
+                };
+                if page.crumb_menu == Some(index) {
+                    return;
+                }
+                let Some((_, path)) = page.path_crumbs().get(index).cloned() else {
+                    return;
+                };
+                let Some(core) = page.core.clone() else {
+                    return;
+                };
+                // The root offers its children; other crumbs offer folders with the same parent.
+                let parent = path
+                    .as_deref()
+                    .and_then(|path| Path::new(path).parent())
+                    .filter(|parent| Some(*parent) != page.last_root.as_deref())
+                    .map(|parent| parent.to_string_lossy().into_owned());
+                page.crumb_menu = Some(index);
+                page.crumb_folders.clear();
+                page.crumb_scroll = ScrollHandle::new();
+                cx.notify();
+                let task = cx.background_executor().spawn(async move {
+                    core.browse_directory(parent.as_deref(), None, &[], TagFilterMode::And)
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |page, cx| {
+                        if page.crumb_menu == Some(index) {
+                            page.crumb_folders = result
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter(|entry| entry.kind == FileKind::Directory)
+                                .collect();
+                            if let Some(index) = page.crumb_folders.iter().position(|folder| {
+                                path.as_ref().is_some_and(|path| *path == folder.path)
+                            }) {
+                                page.crumb_scroll.scroll_to_item(index);
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            });
+        })
+        .detach();
     }
 
     fn path_crumbs(&self) -> Vec<(String, Option<String>)> {
@@ -854,23 +1144,103 @@ impl BrowserPage {
                     .flex()
                     .items_center()
                     .children(crumbs.into_iter().enumerate().map(|(index, (name, path))| {
+                        let hover = cx.entity().downgrade();
+                        let menu = cx.entity().downgrade();
+                        let dismiss = cx.entity().downgrade();
+                        let folders = self.crumb_folders.clone();
+                        let crumb_scroll = self.crumb_scroll.clone();
+                        let open = self.crumb_menu == Some(index);
+                        let current_path = path.clone();
                         div()
+                            .id(("browser-crumb-wrap", index))
                             .flex()
                             .items_center()
                             .flex_shrink_0()
+                            .on_hover(move |hovered, _, cx| {
+                                let _ = hover.update(cx, |page, cx| {
+                                    page.hover_crumb(hovered.then_some(index), cx);
+                                });
+                            })
                             .when(index > 0, |el| {
                                 el.child(div().text_color(muted).px_1().child("›"))
                             })
                             .child(
-                                Button::new(("browser-crumb", index))
-                                    .ghost()
-                                    .compact()
-                                    .xsmall()
-                                    .label(name)
-                                    .selected(index == last)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.navigate(path.clone(), cx)
-                                    })),
+                                Popover::new(("browser-crumb-menu", index))
+                                    .open(open)
+                                    .on_open_change(move |open, _, cx| {
+                                        if !*open {
+                                            let _ = dismiss.update(cx, |page, cx| {
+                                                page.crumb_menu = None;
+                                                page.crumb_hover_generation += 1;
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .trigger(
+                                        Button::new(("browser-crumb", index))
+                                            .ghost()
+                                            .compact()
+                                            .xsmall()
+                                            .when(index == 0, |button| {
+                                                button
+                                                    .icon(Icon::default().path("icons/folders.svg"))
+                                                    .accessibility_label(format!(
+                                                        "Library root: {name}"
+                                                    ))
+                                                    .tooltip(format!("Library root: {name}"))
+                                            })
+                                            .when(index != 0, |button| button.label(name.clone()))
+                                            .selected(index == last)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.navigate(path.clone(), cx)
+                                            })),
+                                    )
+                                    .content(move |_, _, _| {
+                                        let hover_menu = menu.clone();
+                                        div()
+                                            .id(("crumb-folders", index))
+                                            .w(px(220.))
+                                            .max_h(px(300.))
+                                            .overflow_y_scroll()
+                                            .track_scroll(&crumb_scroll)
+                                            .flex()
+                                            .flex_col()
+                                            .on_hover(move |hovered, _, cx| {
+                                                let _ = hover_menu.update(cx, |page, cx| {
+                                                    if *hovered {
+                                                        page.crumb_hover_generation += 1;
+                                                    } else {
+                                                        page.hover_crumb(None, cx);
+                                                    }
+                                                });
+                                            })
+                                            .when(folders.is_empty(), |el| el.child("No folders"))
+                                            .children(folders.iter().enumerate().map(
+                                                |(folder_index, folder)| {
+                                                    let target = menu.clone();
+                                                    let folder_path = folder.path.clone();
+                                                    Button::new(("crumb-folder", folder_index))
+                                                        .ghost()
+                                                        .w_full()
+                                                        .justify_start()
+                                                        .icon(gpui_kit::component::IconName::Folder)
+                                                        .label(folder.name.clone())
+                                                        .selected(
+                                                            current_path.as_ref()
+                                                                == Some(&folder.path),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ =
+                                                                target.update(cx, |page, cx| {
+                                                                    page.navigate(
+                                                                        Some(folder_path.clone()),
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                        })
+                                                },
+                                            ))
+                                    }),
                             )
                     })),
             )
@@ -966,7 +1336,20 @@ impl BrowserPage {
             self.selected = vec![path.clone()];
             self.selection_anchor = Some(path);
         }
+        self.scroll_gallery_to_selection();
         self.update_detail(cx);
+    }
+
+    fn scroll_gallery_to_selection(&self) {
+        if self.view == BrowserView::Gallery
+            && self.selected.len() == 1
+            && let Some(index) = self
+                .selected
+                .first()
+                .and_then(|path| self.entries.iter().position(|entry| &entry.path == path))
+        {
+            self.gallery_scroll.scroll_to_item(index);
+        }
     }
 
     fn gallery_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
@@ -1048,10 +1431,11 @@ impl BrowserPage {
                     mime_type: preview.as_ref().and_then(|p| p.mime_type.as_deref()),
                 })
                 .collect();
-            let suggestions = if selected.is_empty() {
+            let limit = core.get_settings()?.suggestions_max_count as usize;
+            let suggestions = if selected.is_empty() || limit == 0 {
                 Vec::new()
             } else {
-                core.suggest_tags("", &contexts, &excluded, 20)
+                core.suggest_tags("", &contexts, &excluded, limit)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|s| s.tag)
@@ -1083,6 +1467,7 @@ impl BrowserPage {
     }
 
     pub(super) fn focus_local_graph(&mut self, path: Option<String>, cx: &mut Context<Self>) {
+        self.local_click_generation += 1;
         self.graph_generation += 1;
         self.graph_focus = path;
         self.local_graph = None;
@@ -1091,6 +1476,37 @@ impl BrowserPage {
         self.graph_error = None;
         self.reload_local_graph(cx);
         cx.notify();
+    }
+
+    pub(super) fn local_graph_file_click(
+        &mut self,
+        path: String,
+        clicks: usize,
+        refocus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_click_generation += 1;
+        let generation = self.local_click_generation;
+        if clicks == 2 {
+            if let Some(core) = &self.core {
+                self.error = core.open_in_default_app(&path).err().map(|e| e.to_string());
+                cx.notify();
+            }
+        } else if clicks == 1 && refocus {
+            // Keep the node in place until a possible second click arrives.
+            let timer = cx
+                .background_executor()
+                .timer(std::time::Duration::from_millis(500));
+            cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.local_click_generation == generation {
+                        this.focus_local_graph(Some(path), cx);
+                    }
+                });
+            })
+            .detach();
+        }
     }
 
     fn reload_local_graph(&mut self, cx: &mut Context<Self>) {
@@ -1156,8 +1572,9 @@ impl BrowserPage {
                     })
                     .collect()
             });
-        let picker =
-            cx.new(|cx| super::tag_picker::TagPicker::new(target, paths, tags, window, cx));
+        let picker = cx.new(|cx| {
+            super::tag_picker::TagPicker::new(target, self.core.clone(), paths, tags, window, cx)
+        });
         window.open_dialog(cx, move |dialog, _, _| {
             dialog
                 .title("Add tags")
@@ -1466,6 +1883,74 @@ fn size_label(size: Option<u64>) -> String {
 }
 
 impl BrowserPage {
+    fn gallery_selection_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected: HashSet<&str> = self.selected.iter().map(String::as_str).collect();
+        div()
+            .id("gallery-selection-grid")
+            .size_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .content_start()
+            .items_start()
+            .gap_2()
+            .p_2()
+            .children(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| selected.contains(entry.path.as_str()))
+                    .map(|(index, entry)| {
+                        let path = entry.path.clone();
+                        let directory = entry.kind == FileKind::Directory;
+                        div()
+                            .id(("gallery-selected", index))
+                            .w(px(152.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(cx.theme().secondary)
+                            .child(if !directory && is_image(&entry.path) {
+                                img(PathBuf::from(&entry.path))
+                                    .w_full()
+                                    .h(px(112.))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .w_full()
+                                    .h(px(112.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_3xl()
+                                    .child(if directory {
+                                        gpui_kit::component::IconName::Folder
+                                    } else {
+                                        gpui_kit::component::IconName::File
+                                    })
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(entry.name.clone()),
+                            )
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                window.focus(&this.file_focus, cx);
+                                this.select(path.clone(), event.modifiers(), cx);
+                            }))
+                    }),
+            )
+    }
+
     fn entry_button(
         &self,
         index: usize,
@@ -1503,8 +1988,9 @@ impl BrowserPage {
             }))
             .when(selected, |el| el.bg(cx.theme().secondary).rounded_md());
         let row = if tiles {
-            row.w(px(96.))
-                .h(px(92.))
+            let thumbnail = if self.view == BrowserView::Icons { self.thumbnail_size } else { 68. };
+            row.w(px(thumbnail + 28.))
+                .h(px(thumbnail + 24.))
                 .flex_shrink_0()
                 .flex()
                 .flex_col()
@@ -1513,12 +1999,12 @@ impl BrowserPage {
                 .gap_1()
                 .child(if !dir && is_image(&entry.path) {
                     img(PathBuf::from(&entry.path))
-                        .w(px(68.))
-                        .h(px(54.))
+                        .w(px(thumbnail))
+                        .h(px(thumbnail * 0.8))
                         .object_fit(ObjectFit::Contain)
                         .into_any_element()
                 } else {
-                    div().h(px(54.)).text_3xl().child(icon).into_any_element()
+                    div().h(px(thumbnail * 0.8)).items_center().flex().text_3xl().child(icon).into_any_element()
                 })
                 .child(
                     div()
@@ -1649,8 +2135,32 @@ impl BrowserPage {
     }
 
     pub(crate) fn render_inspector(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_inspector_sections(cx, true, true)
+    }
+
+    pub(crate) fn render_details(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_inspector_sections(cx, true, false)
+            .into_any_element()
+    }
+
+    pub(crate) fn render_tags(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.render_inspector_sections(cx, false, true)
+            .into_any_element()
+    }
+
+    fn render_inspector_sections(
+        &mut self,
+        cx: &mut Context<Self>,
+        show_details: bool,
+        show_tags: bool,
+    ) -> impl IntoElement {
         let files = self.selected_files();
-        div()
+        let image = self
+            .preview
+            .as_ref()
+            .filter(|p| show_details && p.preview_kind == PreviewKind::Image)
+            .map(|p| PathBuf::from(p.thumbnail_path.as_ref().unwrap_or(&p.path)));
+        let details = div()
             .size_full()
             .id("inspector")
             .overflow_y_scroll()
@@ -1658,27 +2168,24 @@ impl BrowserPage {
             .flex_col()
             .gap_2()
             .p_3()
-            .when(self.selected.is_empty(), |el| {
+            .when(show_details && self.selected.is_empty(), |el| {
                 el.child("Select a file to view its details.")
             })
-            .when(self.selected.len() > 1, |el| {
+            .when(show_details && self.selected.len() > 1, |el| {
                 el.child(format!("{} items selected", self.selected.len()))
             })
-            .when(self.selected.len() == 1 && files.is_empty(), |el| {
-                el.child(Label::new("Folder"))
-                    .child(self.selected[0].clone())
-            })
-            .when_some(self.preview.as_ref(), |el, p| {
-                el.when(p.preview_kind == PreviewKind::Image, |el| {
-                    el.child(Label::new("Preview")).child(
-                        img(PathBuf::from(p.thumbnail_path.as_ref().unwrap_or(&p.path)))
-                            .w_full()
-                            .h(px(140.))
-                            .object_fit(ObjectFit::Contain),
-                    )
+            .when(
+                show_details && self.selected.len() == 1 && files.is_empty(),
+                |el| {
+                    el.child(Label::new("Folder"))
+                        .child(self.selected[0].clone())
+                },
+            )
+            .when_some(self.preview.as_ref().filter(|_| show_details), |el, p| {
+                el.when(p.preview_kind != PreviewKind::Image, |el| {
+                    el.child(Separator::horizontal())
                 })
-                .child(Separator::horizontal())
-                .child(Label::new("Details"))
+                .when(show_tags, |el| el.child(Label::new("Details")))
                 .child(div().text_lg().child(p.name.clone()))
                 .child(
                     div()
@@ -1697,14 +2204,16 @@ impl BrowserPage {
                         .child(p.path.clone()),
                 )
             })
-            .when(!files.is_empty(), |el| {
-                el.child(Separator::horizontal())
+            .when(show_tags && !files.is_empty(), |el| {
+                el.when(show_details, |el| el.child(Separator::horizontal()))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .child(Label::new("Tags"))
+                            .justify_end()
+                            .when(show_details, |el| {
+                                el.justify_between().child(Label::new("Tags"))
+                            })
                             .child(
                                 Button::new("add-tag")
                                     .ghost()
@@ -1733,7 +2242,8 @@ impl BrowserPage {
                                 return Button::new(("apply-partial-tag", id as u64))
                                     .ghost()
                                     .compact()
-                                    .xsmall()
+                                    .small()
+                                    .h_auto()
                                     .p_0()
                                     .accessibility_label(format!("Apply {} to all", tag.name))
                                     .tooltip(format!("On {count} of {} files", files.len()))
@@ -1754,7 +2264,7 @@ impl BrowserPage {
                                         .xsmall()
                                         .compact()
                                         .ml_1()
-                                        .h_3()
+                                        .h_4()
                                         .min_w_0()
                                         .p_0()
                                         .child(div().text_color(color).child("×"))
@@ -1791,7 +2301,8 @@ impl BrowserPage {
                                         Button::new(("suggestion", tag.id as u64))
                                             .ghost()
                                             .compact()
-                                            .xsmall()
+                                            .small()
+                                            .h_auto()
                                             .p_0()
                                             .accessibility_label(format!("Add {}", name))
                                             .tooltip("Add tag")
@@ -1803,7 +2314,39 @@ impl BrowserPage {
                                 ))
                             }),
                     )
-            })
+            });
+        if let Some(image) = image {
+            v_resizable("information-preview-split")
+                .child(
+                    resizable_panel()
+                        .size(px(190.))
+                        .size_range(px(80.)..px(700.))
+                        .child(
+                            div()
+                                .size_full()
+                                .min_h_0()
+                                .overflow_hidden()
+                                .p_3()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(Label::new("Preview"))
+                                .child(
+                                    div().relative().flex_1().min_h_0().overflow_hidden().child(
+                                        img(image)
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                                ),
+                        ),
+                )
+                .child(resizable_panel().child(details))
+                .into_any_element()
+        } else {
+            details.into_any_element()
+        }
     }
 
     pub(crate) fn render_local_graph(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1820,6 +2363,7 @@ impl BrowserPage {
             .child(super::local_graph::render(
                 self.local_graph.as_ref(),
                 &self.graph_positions,
+                self.graph_viewport_side,
                 &self.tags,
                 self.core.clone(),
                 self.graph_error.as_deref(),
@@ -1828,12 +2372,19 @@ impl BrowserPage {
                 cx,
             ))
     }
+
+    pub(super) fn set_graph_viewport_side(&mut self, side: Pixels, cx: &mut Context<Self>) {
+        if self.graph_viewport_side != side {
+            self.graph_viewport_side = side;
+            cx.notify();
+        }
+    }
 }
 
 impl Render for BrowserPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let narrow = window.viewport_size().width < px(760.);
-        let sidebar_visible = if narrow {
+        let sidebar_visible = !self.related_only && if narrow {
             self.narrow_sidebar_open
         } else {
             self.show_tag_sidebar
@@ -1852,20 +2403,12 @@ impl Render for BrowserPage {
                 div()
                     .debug_selector(|| "browser-toolbar".to_string())
                     .min_w_0()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
+                    .flex_shrink_0()
+                    .child(super::toolbar_frame(
                         Toolbar::new("browser-navigation-toolbar")
                             .w_full()
                             .min_w_0()
-                            .child(
-                                Button::new("new-browser-tab")
-                                    .ghost()
-                                    .icon(gpui_kit::component::IconName::Plus)
-                                    .tooltip("New browser tab")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenBrowserTab))),
-                            )
-                            .child(
+                            .when(!self.related_only, |bar| bar.child(
                                 ToolbarGroup::new("browser-navigation")
                                     .label("Navigation")
                                     .child(
@@ -1895,8 +2438,8 @@ impl Render for BrowserPage {
                                             .disabled(self.current.is_none())
                                             .on_click(cx.listener(|this, _, _, cx| this.up(cx))),
                                     ),
-                            )
-                            .when(!portable, |bar| {
+                            ))
+                            .when(!portable && !self.related_only, |bar| {
                                 bar.child(
                                     Button::new("choose-root")
                                         .icon(Icon::default().path("icons/folder-open.svg"))
@@ -1906,8 +2449,22 @@ impl Render for BrowserPage {
                                         ),
                                 )
                             })
+                            .when(!self.related_only, |bar| bar
                             .content(self.render_path_bar(cx))
                             .content(Separator::vertical().h_5())
+                            .content(
+                                Button::new("browser-include-subfolders")
+                                    .ghost()
+                                    .selected(self.include_subfolders)
+                                    .icon(Icon::default().path("icons/folder-tree.svg"))
+                                    .accessibility_label("Show files in subfolders")
+                                    .tooltip("Show files in subfolders")
+                                    .on_click(cx.listener(|page, _, _, cx| {
+                                        page.include_subfolders = !page.include_subfolders;
+                                        page.refresh(cx);
+                                        cx.notify();
+                                    })),
+                            )
                             .content(
                                 Button::new("toggle-browser-tag-sidebar")
                                     .ghost()
@@ -1923,7 +2480,7 @@ impl Render for BrowserPage {
                                         }
                                         cx.notify();
                                     })),
-                            )
+                            ))
                             .content(
                                 ButtonGroup::new("browser-view-mode")
                                     .outline()
@@ -1963,6 +2520,7 @@ impl Render for BrowserPage {
                                                     this.view = *view;
                                                     if *view == BrowserView::Gallery {
                                                         window.focus(&this.file_focus, cx);
+                                                        this.scroll_gallery_to_selection();
                                                     }
                                                     cx.notify();
                                                 }
@@ -1970,8 +2528,27 @@ impl Render for BrowserPage {
                                         },
                                     )),
                             )
+                            .when(self.view == BrowserView::Icons, |bar| {
+                                let slider = self.thumbnail_slider.clone();
+                                bar.content(
+                                    Popover::new("thumbnail-size")
+                                        .trigger(
+                                            Button::new("thumbnail-size-button")
+                                                .ghost()
+                                                .icon(Icon::default().path("icons/thumbnail-size.svg"))
+                                                .accessibility_label("Thumbnail size")
+                                                .tooltip("Thumbnail size"),
+                                        )
+                                        .content(move |_, _, _| {
+                                            div().w(px(220.)).p_3().flex().flex_col().gap_2()
+                                                .child(Label::new("Thumbnail size"))
+                                                .child(Slider::new(&slider))
+                                        }),
+                                )
+                            })
                             .content(div().w(px(160.)).child(Input::new(&self.search))),
-                    ),
+                        cx,
+                    )),
             )
             .when_some(self.path_error.clone(), |el, error| {
                 el.child(Alert::error("browser-path-error", error))
@@ -1981,16 +2558,21 @@ impl Render for BrowserPage {
                 |el, error| el.child(Alert::error("browser-error", error)),
             )
             .when(
-                !self.filter.is_empty() || !self.excluded_tags.is_empty(),
+                !self.related_only || !self.filter.is_empty() || !self.excluded_tags.is_empty(),
                 |el| {
                     el.child(
                         div()
+                            .id("browser-active-tag-filters")
                             .flex()
-                            .flex_wrap()
+                            .flex_shrink_0()
+                            .min_w_0()
+                            .h(px(36.))
+                            .overflow_x_scroll()
                             .items_center()
                             .gap_2()
                             .px_3()
-                            .py_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
                             .child(
                                 div()
                                     .text_xs()
@@ -2031,7 +2613,6 @@ impl Render for BrowserPage {
                     )
                 },
             )
-            .when(self.loading, |el| el.child("Loading…"))
             .child(
                 div()
                     .flex()
@@ -2039,14 +2620,12 @@ impl Render for BrowserPage {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .when(!narrow && sidebar_visible, |el| {
-                        el.child(self.render_tag_sidebar(cx))
-                    })
                     .child({
                         let el = div()
                             .id("file-browser-content")
                             .flex_1()
                             .min_h_0()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .track_focus(&self.file_focus)
@@ -2075,7 +2654,7 @@ impl Render for BrowserPage {
                                     this.gallery_key(event, cx);
                                 }
                             }));
-                        match self.view {
+                        let content = match self.view {
                             BrowserView::List => el
                                 .child(
                                     div()
@@ -2134,33 +2713,59 @@ impl Render for BrowserPage {
                             BrowserView::Gallery => el
                                 .child(
                                     div()
+                                        .id("gallery-preview")
+                                        .relative()
                                         .flex_1()
                                         .min_h_0()
+                                        .min_w_0()
                                         .overflow_hidden()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .p_4()
-                                        .when_some(self.preview.as_ref(), |el, p| {
-                                            if p.preview_kind == PreviewKind::Image {
-                                                el.child(
-                                                    img(PathBuf::from(&p.path))
-                                                        .size_full()
-                                                        .object_fit(ObjectFit::Contain),
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .top_0()
+                                                .bottom_0()
+                                                .left_0()
+                                                .right_0()
+                                                .p_4()
+                                                .flex()
+                                                .when(self.selected.len() > 1, |el| {
+                                                    el.child(self.gallery_selection_grid(cx))
+                                                })
+                                                .when(self.selected.len() <= 1, |el| {
+                                                    el.items_center().justify_center()
+                                                })
+                                                .when_some(
+                                                    self.preview
+                                                        .as_ref()
+                                                        .filter(|_| self.selected.len() <= 1),
+                                                    |el, p| {
+                                                        if p.preview_kind == PreviewKind::Image {
+                                                            el.child(
+                                                                img(PathBuf::from(&p.path))
+                                                                    .size_full()
+                                                                    .object_fit(ObjectFit::Contain),
+                                                            )
+                                                        } else {
+                                                            el.child(p.name.clone())
+                                                        }
+                                                    },
                                                 )
-                                            } else {
-                                                el.child(p.name.clone())
-                                            }
-                                        })
-                                        .when(self.preview.is_none(), |el| {
-                                            el.child("Select a file to preview")
-                                        }),
+                                                .when(
+                                                    self.selected.is_empty()
+                                                        || (self.selected.len() == 1
+                                                            && self.preview.is_none()),
+                                                    |el| el.child("Select a file to preview"),
+                                                ),
+                                        ),
                                 )
                                 .child(
-                                    div()
+                                    Scrollbar::bind_scroll_parent(
+                                        div()
                                         .id("gallery-strip")
+                                        .relative()
                                         .track_scroll(&self.gallery_scroll)
                                         .h(px(112.))
+                                        .min_w_0()
                                         .flex_shrink_0()
                                         .overflow_x_scroll()
                                         .flex()
@@ -2178,7 +2783,43 @@ impl Render for BrowserPage {
                                                 })
                                                 .collect::<Vec<_>>(),
                                         ),
+                                        std::rc::Rc::new(self.gallery_scroll.clone()),
+                                        ScrollbarAxis::Horizontal,
+                                    )
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                Scrollbar::horizontal(&self.gallery_scroll)
+                                                    .id("gallery-strip-scrollbar")
+                                                    .viewport_from_layout()
+                                                    .mode(ScrollbarMode::Scrolling),
+                                            ),
+                                        ),
                                 ),
+                        };
+                        if !narrow && sidebar_visible {
+                            h_resizable(("browser-content-split", self.filter_split.revision()))
+                                .on_resize({
+                                    let target = cx.entity().downgrade();
+                                    move |state, _, cx| {
+                                        if let Some(&width) = state.read(cx).sizes().first() {
+                                            let _ = target.update(cx, |page, cx| {
+                                                page.filter_split.record(width);
+                                                cx.notify();
+                                            });
+                                        }
+                                    }
+                                })
+                                .child(
+                                    resizable_panel()
+                                        .size(px(self.filter_split.width()))
+                                        .size_range(px(140.)..px(420.))
+                                        .fixed()
+                                        .child(self.render_tag_sidebar(cx)),
+                                )
+                                .child(resizable_panel().child(content))
+                                .into_any_element()
+                        } else {
+                            content.into_any_element()
                         }
                     })
                     .when(narrow && sidebar_visible, |el| {
@@ -2189,6 +2830,7 @@ impl Render for BrowserPage {
                                 .top_0()
                                 .bottom_0()
                                 .left_0()
+                                .w(px(190.))
                                 .bg(cx.theme().background)
                                 .border_l_1()
                                 .border_color(cx.theme().border)
@@ -2602,6 +3244,9 @@ mod ui_tests {
         assert_eq!(related, 2);
         let point = cx.debug_bounds("local-graph-node-2").unwrap().center();
         cx.simulate_click(point, Modifiers::none());
+        cx.run_until_parked();
+        let executor = cx.update(|_, cx| cx.background_executor().clone());
+        executor.advance_clock(std::time::Duration::from_millis(501));
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(page.read(cx).graph_focus.as_deref(), Some(b.as_str()));

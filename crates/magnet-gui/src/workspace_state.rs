@@ -21,6 +21,12 @@ pub(crate) struct BrowserTabState {
     pub closed_tags: Vec<i64>,
     #[serde(default = "default_show_tag_sidebar")]
     pub show_tag_sidebar: bool,
+    #[serde(default)]
+    pub filter_width: Option<f32>,
+    #[serde(default)]
+    pub include_subfolders: bool,
+    #[serde(default)]
+    pub thumbnail_size: Option<f32>,
 }
 
 fn default_show_tag_sidebar() -> bool {

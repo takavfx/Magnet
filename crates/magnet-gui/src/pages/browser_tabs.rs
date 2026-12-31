@@ -1,4 +1,4 @@
-use super::browser::{BrowserPage, OpenBrowserTab, OpenFileInTab};
+use super::browser::{BrowserPage, OpenFileInTab};
 use gpui_kit::gpui::*;
 use magnet_core::MagnetCore;
 use std::sync::Arc;
@@ -8,7 +8,6 @@ struct BrowserTab {
     page: Entity<BrowserPage>,
     _subscription: Subscription,
     _open_file_subscription: Subscription,
-    _new_tab_subscription: Subscription,
 }
 
 pub struct BrowserTabs {
@@ -78,6 +77,31 @@ impl BrowserTabs {
         self.add_page(location, None, window, cx);
     }
 
+    pub(crate) fn open_file_tab(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_page(None, Some(path), window, cx);
+    }
+
+    pub(crate) fn open_folder_tab(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_page(Some(path), None, window, cx);
+    }
+
+    pub(crate) fn open_tag_tab(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_page(None, None, window, cx);
+        self.tabs[self.active]
+            .page
+            .update(cx, |page, cx| page.open_tag_files(id, window, cx));
+    }
+
     fn add_page(
         &mut self,
         location: Option<String>,
@@ -99,16 +123,11 @@ impl BrowserTabs {
                 this.add_page(None, Some(event.0.clone()), window, cx);
             },
         );
-        let new_tab_subscription =
-            cx.subscribe_in(&page, window, |this, _, _: &OpenBrowserTab, window, cx| {
-                this.add(window, cx);
-            });
         self.tabs.push(BrowserTab {
             id: self.next_id,
             page,
             _subscription: subscription,
             _open_file_subscription: open_file_subscription,
-            _new_tab_subscription: new_tab_subscription,
         });
         self.next_id += 1;
         self.active = self.tabs.len() - 1;
@@ -311,6 +330,17 @@ mod ui_tests {
             assert_eq!(page.location().as_deref(), file.parent().unwrap().to_str());
             assert_eq!(page.status_summary().0, "1 selected");
         });
+        // A scan or workspace refresh can arrive after the new tab opens.
+        cx.update(|_, cx| {
+            let page = tabs.read(cx).inspector();
+            page.update(cx, |page, cx| page.refresh_tab(cx));
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let page = tabs.read(cx).inspector().read(cx);
+            assert_eq!(page.status_summary().0, "1 selected");
+            assert_eq!(page.preview_path(), file.to_str());
+        });
     }
 
     #[gpui_kit::test]
@@ -330,7 +360,7 @@ mod ui_tests {
                 .downcast::<BrowserTabs>()
                 .unwrap()
         });
-        cx.update(|window, cx| window.click("new-browser-tab", cx));
+        cx.update(|window, cx| tabs.update(cx, |tabs, cx| tabs.add(window, cx)));
         cx.run_until_parked();
         cx.update(|_, cx| {
             assert_eq!(tabs.read(cx).tabs.len(), 2);
