@@ -1,32 +1,77 @@
-use crate::app::app_entity;
+use super::browser::BrowserView;
+use crate::app::update_app;
+use crate::appearance::ThemePreference;
 use crate::wizard::WizardMode;
-use gpui_kit::component::input::{Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{
-    Disableable, Icon,
-    button::{Button, ButtonVariants},
+    Colorize, Disableable, Icon, IndexPath, WindowExt,
+    button::Button,
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     label::Label,
+    notification::Notification,
+    searchable_list::SearchableListItem,
+    select::{Select, SelectEvent, SelectState},
     setting::{
         NumberFieldOptions, SettingField, SettingGroup, SettingItem, SettingPage, Settings,
         SettingsState,
     },
     switch::Switch,
-    toolbar::{Toolbar, ToolbarGroup},
 };
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
 use magnet_core::{
     MagnetCore,
-    models::settings::{AppSettings, Library},
+    models::settings::{AppSettings, GraphNodeColors, Library},
 };
 use std::sync::Arc;
 
+impl SearchableListItem for BrowserView {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        self.label().into()
+    }
+    fn value(&self) -> &Self {
+        self
+    }
+
+    fn display_title(&self) -> Option<AnyElement> {
+        Some(self.icon_label().into_any_element())
+    }
+
+    fn render(&self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        self.icon_label()
+    }
+}
+
+impl BrowserView {
+    fn icon_label(self) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Icon::default().path(self.icon()))
+            .child(self.label())
+    }
+}
+
 pub struct SettingsPage {
+    window: AnyWindowHandle,
+    main_window: Option<AnyWindowHandle>,
     core: Option<Arc<MagnetCore>>,
     draft: AppSettings,
+    theme_preference: ThemePreference,
+    saved_theme: ThemePreference,
     settings: Entity<SettingsState>,
+    view_select: Entity<SelectState<Vec<BrowserView>>>,
+    _view_subscription: Subscription,
+    _settings_subscription: Subscription,
     libraries: Vec<Library>,
     excluded_dirs: Entity<TextareaState>,
     excluded_files: Entity<TextareaState>,
+    graph_pickers: [Entity<ColorPickerState>; 4],
+    _graph_color_subscriptions: Vec<Subscription>,
+    _text_subscriptions: Vec<Subscription>,
     delete_pending: Option<i64>,
     delete_file: bool,
     status: Option<String>,
@@ -34,26 +79,180 @@ pub struct SettingsPage {
 
 impl SettingsPage {
     pub fn new(core: Option<Arc<MagnetCore>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = cx.new(|cx| SettingsState::new(window, cx));
+        let settings_subscription = cx.observe(&settings, |_, _, cx| cx.notify());
+        let view_select = cx.new(|cx| {
+            SelectState::new(
+                BrowserView::ALL.to_vec(),
+                Some(IndexPath::new(1)),
+                window,
+                cx,
+            )
+        });
+        let view_subscription = cx.subscribe(
+            &view_select,
+            |this: &mut Self, _, event: &SelectEvent<Vec<BrowserView>>, cx| {
+                if let SelectEvent::Confirm(Some(view)) = event {
+                    if this.draft.default_browser_view == view.setting() {
+                        return;
+                    }
+                    this.draft.default_browser_view = view.setting().into();
+                    this.save(cx);
+                }
+            },
+        );
         let mut page = Self {
+            window: window.window_handle(),
+            main_window: None,
             core,
             draft: AppSettings::default(),
-            settings: cx.new(|cx| SettingsState::new(window, cx)),
+            theme_preference: ThemePreference::current(cx),
+            saved_theme: ThemePreference::current(cx),
+            settings,
+            view_select,
+            _view_subscription: view_subscription,
+            _settings_subscription: settings_subscription,
             libraries: vec![],
             excluded_dirs: cx.new(|cx| TextareaState::new(window, cx).rows(3)),
             excluded_files: cx.new(|cx| TextareaState::new(window, cx).rows(4)),
+            graph_pickers: std::array::from_fn(|i| {
+                let color =
+                    super::tag_color(Some(graph_color_field(&GraphNodeColors::default(), i)))
+                        .unwrap();
+                cx.new(|cx| ColorPickerState::new(window, cx).default_value(color))
+            }),
+            _graph_color_subscriptions: Vec::new(),
+            _text_subscriptions: Vec::new(),
             delete_pending: None,
             delete_file: false,
             status: None,
         };
+        for (i, picker) in page.graph_pickers.iter().enumerate() {
+            page._graph_color_subscriptions.push(cx.subscribe_in(
+                picker,
+                window,
+                move |this, _, event, _, cx| {
+                    let ColorPickerEvent::Change(value) = event;
+                    if let Some(color) = value {
+                        let color = Hsla { a: 1., ..*color }.to_hex();
+                        if *graph_color_field_mut(&mut this.draft.graph_node_colors, i) != color {
+                            *graph_color_field_mut(&mut this.draft.graph_node_colors, i) = color;
+                            this.save(cx);
+                        }
+                    }
+                },
+            ));
+        }
+        for input in [&page.excluded_dirs, &page.excluded_files] {
+            page._text_subscriptions.push(cx.subscribe(
+                input,
+                |this, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let dirs = this.excluded_dirs.read(cx).value().to_string();
+                        let files = this.excluded_files.read(cx).value().to_string();
+                        if dirs != this.draft.exclusion_dir_patterns
+                            || files != this.draft.exclusion_file_patterns
+                        {
+                            this.save(cx);
+                        }
+                    }
+                },
+            ));
+        }
         page.refresh(window, cx);
         page
     }
 
+    pub(crate) fn set_main_window(&mut self, main: AnyWindowHandle) {
+        self.main_window = Some(main);
+    }
+
+    fn notify_main(&self, library_changed: bool, cx: &mut Context<Self>) {
+        if let Some(main) = self.main_window {
+            cx.defer(move |cx| {
+                update_app(main, cx, |root, window, cx| {
+                    if library_changed {
+                        root.settings_changed(window, cx)
+                    } else {
+                        root.preferences_changed(cx)
+                    }
+                });
+            });
+        }
+    }
+
+    fn show_error(&self, message: String, cx: &mut App) {
+        let window = self.window;
+        cx.defer(move |cx| {
+            let _ = cx.update_window(window, |_, window, cx| {
+                window.push_notification(Notification::error(message), cx);
+            });
+        });
+    }
+
+    pub(crate) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
+        let index = self.settings.read(cx).selected_index();
+        let (title, description) = match index.page_ix {
+            0 => (
+                "General",
+                "Application appearance, language, startup, tag suggestions and graph colors.",
+            ),
+            1 => (
+                "Files",
+                "Configure which files and directories are excluded from scans.",
+            ),
+            2 => (
+                "Processing",
+                "Configure metadata synchronization, reanalysis and file watching.",
+            ),
+            3 => (
+                "Safety",
+                "Configure protection and retention of snapshots and orphan records.",
+            ),
+            4 => (
+                "Libraries",
+                "Manage registered libraries and inspect library health.",
+            ),
+            _ => (
+                "Settings",
+                "Choose a settings section to see its description.",
+            ),
+        };
+        div()
+            .size_full()
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(Label::new("Settings section"))
+            .child(div().text_lg().child(title))
+            .child(description)
+            .into_any_element()
+    }
+
     pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.theme_preference = ThemePreference::current(cx);
+        self.saved_theme = self.theme_preference;
         let Some(core) = &self.core else { return };
         match (core.get_settings(), core.list_libraries()) {
             (Ok(settings), Ok(libraries)) => {
                 self.draft = settings;
+                let view = BrowserView::from_setting(&self.draft.default_browser_view);
+                let index = BrowserView::ALL
+                    .iter()
+                    .position(|v| *v == view)
+                    .unwrap_or(1);
+                self.view_select.update(cx, |select, cx| {
+                    select.set_selected_index(Some(IndexPath::new(index)), window, cx)
+                });
+                super::set_graph_appearance(&self.draft.graph_node_colors, cx);
+                for (i, picker) in self.graph_pickers.iter().enumerate() {
+                    if let Some(color) =
+                        super::tag_color(Some(graph_color_field(&self.draft.graph_node_colors, i)))
+                    {
+                        picker.update(cx, |picker, cx| picker.set_value(color, window, cx));
+                    }
+                }
                 self.libraries = libraries;
                 self.excluded_dirs.update(cx, |v, cx| {
                     v.set_value(self.draft.exclusion_dir_patterns.clone(), window, cx)
@@ -62,7 +261,7 @@ impl SettingsPage {
                     v.set_value(self.draft.exclusion_file_patterns.clone(), window, cx)
                 });
             }
-            (Err(e), _) | (_, Err(e)) => self.status = Some(e.to_string()),
+            (Err(e), _) | (_, Err(e)) => self.show_error(e.to_string(), cx),
         }
         self.delete_pending = None;
         self.delete_file = false;
@@ -73,12 +272,28 @@ impl SettingsPage {
         let Some(core) = &self.core else { return };
         self.draft.exclusion_dir_patterns = self.excluded_dirs.read(cx).value().to_string();
         self.draft.exclusion_file_patterns = self.excluded_files.read(cx).value().to_string();
+        // Graph settings are edited in the graph window independently.
+        match core.get_settings() {
+            Ok(current) => self.draft.graph_display = current.graph_display,
+            Err(error) => {
+                self.show_error(format!("Could not load settings: {error}"), cx);
+                return;
+            }
+        }
+        self.status = None;
         match core.update_settings(&self.draft) {
             Ok(settings) => {
                 self.draft = settings;
-                self.status = Some("Settings saved.".into());
+                super::set_graph_appearance(&self.draft.graph_node_colors, cx);
+                if self.theme_preference != self.saved_theme {
+                    match self.theme_preference.save(core.data_dir(), cx) {
+                        Ok(()) => self.saved_theme = self.theme_preference,
+                        Err(e) => self.show_error(format!("Could not save theme: {e}"), cx),
+                    }
+                }
+                self.notify_main(false, cx);
             }
-            Err(e) => self.status = Some(e.to_string()),
+            Err(e) => self.show_error(format!("Could not save settings: {e}"), cx),
         }
         cx.notify();
     }
@@ -112,7 +327,7 @@ impl SettingsPage {
                                 .join("\n")
                         });
                     }
-                    Err(e) => self.status = Some(e.to_string()),
+                    Err(e) => self.show_error(e.to_string(), cx),
                 }
                 cx.notify();
                 return;
@@ -121,19 +336,20 @@ impl SettingsPage {
         };
         match result {
             Ok(()) => {
-                self.status = Some(format!("Library {action} completed."));
+                self.status = None;
                 if action == "switch" {
                     self.refresh(window, cx);
+                    self.notify_main(true, cx);
                 } else {
                     match core.list_libraries() {
                         Ok(libs) => self.libraries = libs,
-                        Err(e) => self.status = Some(e.to_string()),
+                        Err(e) => self.show_error(e.to_string(), cx),
                     }
                 }
                 self.delete_pending = None;
                 self.delete_file = false;
             }
-            Err(e) => self.status = Some(e.to_string()),
+            Err(e) => self.show_error(e.to_string(), cx),
         }
         cx.notify();
     }
@@ -142,9 +358,87 @@ impl SettingsPage {
 fn edit(entity: &Entity<SettingsPage>, cx: &mut App, change: impl FnOnce(&mut AppSettings)) {
     entity.update(cx, |page, cx| {
         change(&mut page.draft);
-        page.status = None;
-        cx.notify();
+        page.save(cx);
     });
+}
+
+fn graph_color_field(colors: &GraphNodeColors, index: usize) -> &str {
+    match index {
+        0 => &colors.file_light,
+        1 => &colors.file_dark,
+        2 => &colors.folder_light,
+        _ => &colors.folder_dark,
+    }
+}
+
+fn graph_color_field_mut(colors: &mut GraphNodeColors, index: usize) -> &mut String {
+    match index {
+        0 => &mut colors.file_light,
+        1 => &mut colors.file_dark,
+        2 => &mut colors.folder_light,
+        _ => &mut colors.folder_dark,
+    }
+}
+
+fn graph_color_setting(
+    entity: &Entity<SettingsPage>,
+    index: usize,
+    title: &'static str,
+) -> SettingItem {
+    let entity = entity.clone();
+    SettingItem::new(
+        title,
+        SettingField::render(move |_, _, cx| {
+            let page = entity.read(cx);
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(graph_color_field(&page.draft.graph_node_colors, index).to_owned())
+                .child(ColorPicker::new(&page.graph_pickers[index]).accessibility_label(title))
+        }),
+    )
+    .id(title)
+    .keywords(["graph", "color", "nodes"])
+}
+
+fn default_view_setting(entity: &Entity<SettingsPage>) -> SettingItem {
+    let entity = entity.clone();
+    SettingItem::new(
+        "Default browser view",
+        SettingField::render(move |_, _, cx| {
+            let select = entity.read(cx).view_select.clone();
+            Select::new(&select).w(px(150.))
+        }),
+    )
+    .id("default-browser-view")
+    .description("View used when opening a new Browser tab.")
+    .keywords(["browser", "view", "icons", "list", "gallery"])
+}
+
+fn theme_setting(entity: &Entity<SettingsPage>) -> SettingItem {
+    let reader = entity.clone();
+    let writer = entity.clone();
+    SettingItem::new(
+        "Theme",
+        SettingField::dropdown(
+            vec![
+                ("system".into(), "System".into()),
+                ("light".into(), "Light".into()),
+                ("dark".into(), "Dark".into()),
+            ],
+            move |cx| reader.read(cx).theme_preference.value().into(),
+            move |value, cx| {
+                writer.update(cx, |page, cx| {
+                    page.theme_preference = ThemePreference::from_value(&value);
+                    page.save(cx);
+                })
+            },
+        ),
+    )
+    .id("theme")
+    .description("Choose the application appearance. System follows the operating system.")
+    .keywords(["appearance", "theme", "dark", "light"])
 }
 
 fn choice(
@@ -202,6 +496,30 @@ fn root_tag_suggestions(entity: &Entity<SettingsPage>) -> SettingItem {
     .id("suggestions-root-tags")
     .description("Include tags without a parent in file suggestions.")
     .keywords(["suggestions", "tags", "root"])
+}
+
+fn suggestions_max_count(entity: &Entity<SettingsPage>) -> SettingItem {
+    let reader = entity.clone();
+    let writer = entity.clone();
+    SettingItem::new(
+        "Maximum suggestions",
+        SettingField::number_input(
+            NumberFieldOptions {
+                min: 0.,
+                max: magnet_core::models::settings::MAX_SUGGESTIONS_COUNT as f64,
+                step: 1.,
+            },
+            move |cx| reader.read(cx).draft.suggestions_max_count as f64,
+            move |value, cx| {
+                edit(&writer, cx, |draft| {
+                    draft.suggestions_max_count = value as i64
+                })
+            },
+        ),
+    )
+    .id("suggestions-max-count")
+    .description("Maximum number of suggested tags per selection. Set to 0 to hide suggestions.")
+    .keywords(["suggestions", "tags", "maximum", "limit"])
 }
 
 fn number(
@@ -331,13 +649,17 @@ impl SettingsPage {
             })
             .keywords([title, "exclude", "patterns"])
         };
-        let create = SettingItem::render(|_, _, _| {
+        let main_window = self.main_window;
+        let create = SettingItem::render(move |_, _, _| {
             Button::new("create-library")
                 .label("Create library…")
-                .on_click(|_, window, cx| {
-                    if let Some(main) = app_entity(window, cx) {
-                        main.update(cx, |root, cx| {
-                            root.open_wizard(WizardMode::Create, window, cx)
+                .on_click(move |_, _, cx| {
+                    if let Some(main) = main_window {
+                        cx.defer(move |cx| {
+                            update_app(main, cx, |root, window, cx| {
+                                window.activate_window();
+                                root.open_wizard(WizardMode::Create, window, cx);
+                            })
                         });
                     }
                 })
@@ -390,21 +712,24 @@ impl SettingsPage {
                 ]))
                 .group(
                     SettingGroup::new()
-                        .title("Tag suggestions")
-                        .item(root_tag_suggestions(&entity)),
+                        .title("Browser")
+                        .item(default_view_setting(&entity)),
                 )
-                .group(SettingGroup::new().title("Appearance").item(choice(
-                    &entity,
-                    "Graph colors",
-                    "Color palette for the graph view.",
-                    &[
-                        ("default", "Default"),
-                        ("contrast", "High contrast"),
-                        ("pastel", "Pastel"),
-                    ],
-                    |s| &s.graph_color_preset,
-                    |s, v| s.graph_color_preset = v,
-                ))),
+                .group(SettingGroup::new().title("Tag suggestions").items([
+                    root_tag_suggestions(&entity),
+                    suggestions_max_count(&entity),
+                ]))
+                .group(
+                    SettingGroup::new()
+                        .title("Appearance")
+                        .item(theme_setting(&entity)),
+                )
+                .group(SettingGroup::new().title("Graph node colors").items([
+                    graph_color_setting(&entity, 0, "Files · Light"),
+                    graph_color_setting(&entity, 1, "Files · Dark"),
+                    graph_color_setting(&entity, 2, "Folders · Light"),
+                    graph_color_setting(&entity, 3, "Folders · Dark"),
+                ])),
             SettingPage::new("Files").resettable(false).group(
                 SettingGroup::new()
                     .title("Scan exclusions")
@@ -517,19 +842,6 @@ impl Render for SettingsPage {
             .min_w_0()
             .flex()
             .flex_col()
-            .child(super::toolbar_frame(
-                Toolbar::new("settings-toolbar").w_full().child(
-                    ToolbarGroup::new("settings-actions").child(
-                        Button::new("save")
-                            .ghost()
-                            .icon(Icon::default().path("icons/save.svg"))
-                            .accessibility_label("Save settings")
-                            .tooltip("Save settings")
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                    ),
-                ),
-                cx,
-            ))
             .child(
                 div().flex_1().min_h_0().min_w_0().p_4().child(
                     Settings::new("magnet-settings")
@@ -583,8 +895,8 @@ mod ui_tests {
         cx.update(|window, cx| window.draw(cx).clear(cx));
         cx.update(|window, cx| {
             window.click("check", cx);
-            window.click("save", cx);
         });
+        cx.run_until_parked();
         assert_eq!(
             core.get_settings().unwrap().suggestions_include_root_tags,
             !original
@@ -622,8 +934,8 @@ mod ui_tests {
         });
         cx.update(|window, cx| {
             window.click("check", cx);
-            window.click("save", cx);
         });
+        cx.run_until_parked();
         assert_eq!(core.get_settings().unwrap().safety_lock_enabled, !original);
     }
 
