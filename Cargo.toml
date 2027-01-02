@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/magnet-core", "crates/magnet-gui"]
+members = ["crates/magnet-core", "crates/magnet-gui", "crates/magnet-mcp"]
+default-members = ["crates/magnet-gui"]
+exclude = ["vendor/gpui-mpv"]
+
+[patch.crates-io]
+gpui-mpv = { path = "vendor/gpui-mpv" }
 
 [workspace.package]
 version = "0.1.0"

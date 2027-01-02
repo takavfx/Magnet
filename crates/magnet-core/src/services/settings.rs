@@ -35,8 +35,26 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
         file_dark
     };
 
+    let mut graph_display = read_setting(&conn, "graph_display")?
+        .and_then(|value| serde_json::from_str::<GraphDisplaySettings>(&value).ok())
+        .unwrap_or_default();
+    // Older libraries may have selected cluster coloring.
+    if graph_display.color_mode == "cluster" {
+        graph_display.color_mode = "tag".into();
+    }
+
     Ok(AppSettings {
         language: read_setting(&conn, "language")?.unwrap_or(defaults.language),
+        image_extensions: read_setting(&conn, "image_extensions")?.unwrap_or(defaults.image_extensions),
+        video_extensions: read_setting(&conn, "video_extensions")?.unwrap_or(defaults.video_extensions),
+        mcp_enabled: read_bool("mcp_enabled", defaults.mcp_enabled)?,
+        mcp_port: read_setting(&conn, "mcp_port")?
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(defaults.mcp_port),
+        mcp_allow_images: read_bool("mcp_allow_images", defaults.mcp_allow_images)?,
+        mcp_allow_tag_writes: read_bool("mcp_allow_tag_writes", defaults.mcp_allow_tag_writes)?,
+        mcp_allow_tabs: read_bool("mcp_allow_tabs", defaults.mcp_allow_tabs)?,
         local_graph_depth: read_setting(&conn, "local_graph_depth")?
             .and_then(|value| value.parse::<u32>().ok())
             .map(|depth| if depth == 0 { 3 } else { depth.min(3) })
@@ -48,6 +66,8 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
         default_browser_view: read_setting(&conn, "default_browser_view")?
             .filter(|v| matches!(v.as_str(), "icons" | "list" | "gallery"))
             .unwrap_or(defaults.default_browser_view),
+        default_browser_layout: read_setting(&conn, "default_browser_layout")?.unwrap_or_default(),
+        default_graph_layout: read_setting(&conn, "default_graph_layout")?.unwrap_or_default(),
         metadata_sync_mode: read_setting(&conn, "metadata_sync_mode")?
             .unwrap_or(defaults.metadata_sync_mode),
         graph_color_preset: read_setting(&conn, "graph_color_preset")?
@@ -61,9 +81,7 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
             folder_dark: read_setting(&conn, "graph_folder_dark")?
                 .unwrap_or(defaults.graph_node_colors.folder_dark),
         },
-        graph_display: read_setting(&conn, "graph_display")?
-            .and_then(|value| serde_json::from_str::<GraphDisplaySettings>(&value).ok())
-            .unwrap_or_default(),
+        graph_display,
         startup_mode: read_setting(&conn, "startup_mode")?.unwrap_or(defaults.startup_mode),
         watch_spike_notification_mode: read_setting(&conn, "watch_spike_notification_mode")?
             .unwrap_or(defaults.watch_spike_notification_mode),
@@ -72,6 +90,7 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
             defaults.snapshot_retention_count,
         )?,
         safety_lock_enabled: read_bool("safety_lock_enabled", defaults.safety_lock_enabled)?,
+        confirm_partial_tag_apply: read_bool("confirm_partial_tag_apply", defaults.confirm_partial_tag_apply)?,
         suggestions_include_root_tags: read_bool(
             "suggestions_include_root_tags",
             defaults.suggestions_include_root_tags,
@@ -93,6 +112,9 @@ pub fn get_settings(db_path: &Path) -> CoreResult<AppSettings> {
 }
 
 pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSettings> {
+    if next.mcp_port == 0 {
+        return Err(CoreError::InvalidInput("MCP port must be between 1 and 65535".into()));
+    }
     if !(1..=3).contains(&next.local_graph_depth) {
         return Err(CoreError::InvalidInput("Link depth must be between 1 and 3".into()));
     }
@@ -116,7 +138,7 @@ pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSett
         || !(10..=100).contains(&graph.animation_speed)
         || !matches!(
             graph.color_mode.as_str(),
-            "type" | "tag" | "folder" | "cluster"
+            "type" | "tag" | "folder"
         )
     {
         return Err(CoreError::InvalidInput(
@@ -139,8 +161,17 @@ pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSett
     let bool_str = |v: bool| if v { "true" } else { "false" };
 
     let pairs = [
+        ("mcp_enabled", bool_str(next.mcp_enabled)),
+        ("mcp_port", &next.mcp_port.to_string()),
+        ("mcp_allow_images", bool_str(next.mcp_allow_images)),
+        ("mcp_allow_tag_writes", bool_str(next.mcp_allow_tag_writes)),
+        ("mcp_allow_tabs", bool_str(next.mcp_allow_tabs)),
         ("language", next.language.as_str()),
+        ("image_extensions", next.image_extensions.as_str()),
+        ("video_extensions", next.video_extensions.as_str()),
         ("default_browser_view", next.default_browser_view.as_str()),
+        ("default_browser_layout", next.default_browser_layout.as_str()),
+        ("default_graph_layout", next.default_graph_layout.as_str()),
         ("metadata_sync_mode", next.metadata_sync_mode.as_str()),
         ("graph_color_preset", next.graph_color_preset.as_str()),
         ("graph_node_colors_version", "1"),
@@ -176,6 +207,7 @@ pub fn update_settings(db_path: &Path, next: &AppSettings) -> CoreResult<AppSett
         ),
         ("orphan_retention_mode", next.orphan_retention_mode.as_str()),
         ("safety_lock_enabled", bool_str(next.safety_lock_enabled)),
+        ("confirm_partial_tag_apply", bool_str(next.confirm_partial_tag_apply)),
         (
             "suggestions_include_root_tags",
             bool_str(next.suggestions_include_root_tags),

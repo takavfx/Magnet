@@ -30,10 +30,24 @@ impl LayoutContext {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Browser => "Browser dock layouts",
-            Self::Graph => "Graph dock layouts",
+            Self::Browser => "Browser Dock Layouts",
+            Self::Graph => "Graph Dock Layouts",
         }
     }
+}
+
+pub(crate) fn names(dir: &Path, context: LayoutContext) -> Result<Vec<String>, String> {
+    Ok(read(dir, context)?.into_keys().collect())
+}
+
+pub(crate) fn default_state(core: &magnet_core::MagnetCore, context: LayoutContext) -> Option<TabInspectorState> {
+    let settings = core.get_settings().ok()?;
+    let name = match context {
+        LayoutContext::Browser => settings.default_browser_layout,
+        LayoutContext::Graph => settings.default_graph_layout,
+    };
+    if name.is_empty() { return None; }
+    read(core.data_dir(), context).ok()?.remove(&name)
 }
 
 fn read(dir: &Path, context: LayoutContext) -> Result<Presets, String> {
@@ -162,15 +176,17 @@ impl LayoutDialog {
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, window: &Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).value().trim().to_owned();
         if name.is_empty() || name.chars().count() > 80 {
             self.error = Some("Enter a layout name (up to 80 characters).".into());
-        } else if let Some(state) = self
+        } else if let Some(mut state) = self
             .panel
             .upgrade()
             .and_then(|p| p.read(cx).inspector_state(cx))
         {
+            state.sidebar_collapsed = app_entity(window, cx)
+                .map(|root| root.read(cx).sidebar_layout_collapsed());
             match read(&self.dir, self.context).and_then(|mut presets| {
                 presets.insert(name, state);
                 write(&self.dir, self.context, &presets)?;
@@ -202,6 +218,11 @@ impl LayoutDialog {
             })
             .unwrap_or(false);
         if applied {
+            if let Some(collapsed) = self.presets.get(name).and_then(|state| state.sidebar_collapsed)
+                && let Some(root) = app_entity(window, cx)
+            {
+                root.update(cx, |root, cx| root.restore_sidebar_layout(collapsed, cx));
+            }
             window.close_dialog(cx);
         } else {
             self.error = Some("This layout cannot be applied to this tab.".into());
@@ -216,7 +237,7 @@ impl Render for LayoutDialog {
             .flex()
             .flex_col()
             .gap_3()
-            .child(Label::new("Save current layout"))
+            .child(Label::new("Save Current Layout"))
             .child(
                 div()
                     .flex()
@@ -225,10 +246,10 @@ impl Render for LayoutDialog {
                     .child(
                         Button::new("save-dock-layout")
                             .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
                     ),
             )
-            .child(Label::new("Saved layouts"))
+            .child(Label::new("Saved Layouts"))
             .when(self.presets.is_empty(), |el| el.child("No saved layouts."))
             .children(
                 self.presets

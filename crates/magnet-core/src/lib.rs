@@ -37,6 +37,18 @@ pub struct MagnetCore {
 }
 
 impl MagnetCore {
+    /// Keep an operation on the expected library while preventing a concurrent switch.
+    pub fn with_active_library<T>(
+        &self,
+        expected: &Path,
+        operation: impl FnOnce(&Self) -> CoreResult<T>,
+    ) -> CoreResult<T> {
+        let _guard = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
+        if self.active_db_path()? != expected {
+            return Err(CoreError::OperationBlocked("Active library changed; reconnect to the current library".into()));
+        }
+        operation(self)
+    }
     pub fn data_dir(&self) -> &Path {
         &self.paths.data_dir
     }
@@ -198,6 +210,19 @@ impl MagnetCore {
         services::file_moves::move_file(&root, &db, source, destination_directory)
     }
 
+    /// Move a library file to the operating system's trash, retaining its tag history.
+    pub fn trash_file(&self, library: &Path, source: &str) -> CoreResult<()> {
+        let _operation = self.file_operations.lock().map_err(|_| CoreError::LockPoisoned("file_operations"))?;
+        let root = self.require_root()?;
+        let db = self.active_db_path()?;
+        if db != library {
+            return Err(CoreError::OperationBlocked("The active library changed; reopen the delete dialog".into()));
+        }
+        let _lease = self.active_lease.lock().map_err(|_| CoreError::LockPoisoned("active_lease"))?.clone();
+        services::file_moves::recover(&root, &db)?;
+        services::file_trash::trash(&root, &db, source)
+    }
+
     /// Queue the initial scan only if this root has no scan history.
     pub fn ensure_initial_scan(&self) -> CoreResult<()> {
         if self.get_root_directory()?.is_some() && self.latest_scan()?.is_none() {
@@ -302,6 +327,22 @@ impl MagnetCore {
         Ok(preview)
     }
 
+    /// Resolve cached image and video thumbnails for the current browser entries.
+    pub fn media_thumbnails(&self, entries: &[FileEntry]) -> CoreResult<HashMap<String, PathBuf>> {
+        let root = self.require_root()?;
+        let db = self.active_db_path()?;
+        let conn = db::open_library_connection(&db)?;
+        jobs::media_thumbnails(&conn, &db, &root, entries)
+    }
+
+    /// Generate missing thumbnails for the files currently visible in a browser.
+    pub fn request_thumbnails(&self, paths: Vec<String>) -> CoreResult<()> {
+        let root = self.require_root()?;
+        let db = self.active_db_path()?;
+        let lease = self.active_lease.lock().map_err(|_| CoreError::LockPoisoned("active_lease"))?.clone();
+        self.scan_worker.visible_thumbnails(db, lease, root, paths)
+    }
+
     /// List files missing after a scan so a Finder move can be relinked explicitly.
     pub fn missing_files(&self) -> CoreResult<Vec<MissingFile>> {
         let root = self.require_root()?;
@@ -341,6 +382,33 @@ impl MagnetCore {
         jobs::pending(&conn)
     }
 
+    /// Track thumbnail progress and completions for browser cache updates.
+    pub fn thumbnail_activity(&self) -> CoreResult<(u64, i64, i64)> {
+        let conn = db::open_library_connection(&self.active_db_path()?)?;
+        jobs::thumbnail_activity(&conn)
+    }
+
+    /// Number and size of cached thumbnails, pending jobs, and last maintenance result.
+    pub fn thumbnail_cache_status(&self) -> CoreResult<(u64, u64, u64, Option<String>)> {
+        let db = self.active_db_path()?;
+        let conn = db::open_library_connection(&db)?;
+        let (count, bytes, pending) = jobs::thumbnail_stats(&conn, &db)?;
+        Ok((count, bytes, pending, self.scan_worker.thumbnail_status(&db)?))
+    }
+
+    pub fn thumbnail_cache_progress(&self) -> CoreResult<(u64, Option<String>)> {
+        let db = self.active_db_path()?;
+        let conn = db::open_library_connection(&db)?;
+        Ok((jobs::pending(&conn)?, self.scan_worker.thumbnail_status(&db)?))
+    }
+
+    /// Rebuild or clear generated thumbnails on the library worker.
+    pub fn maintain_thumbnails(&self, clear: bool) -> CoreResult<()> {
+        let db = self.active_db_path()?;
+        let lease = self.active_lease.lock().map_err(|_| CoreError::LockPoisoned("active_lease"))?.clone();
+        self.scan_worker.thumbnails(db, lease, clear)
+    }
+
     /// Return the file's connected neighborhood at the configured link distance.
     pub fn local_graph(&self, path: &str) -> CoreResult<GraphData> {
         let root = self.require_root()?;
@@ -377,6 +445,26 @@ impl MagnetCore {
         excluded_tag_ids: &[i64],
     ) -> CoreResult<GraphData> {
         self.analyze_graph_mode(path, advanced, tag_ids, excluded_tag_ids, true)
+    }
+
+    /// Analyze tag hierarchy and co-occurrence without file or directory nodes.
+    pub fn analyze_tags_graph(
+        &self, path: Option<&str>, advanced: bool, tag_ids: &[i64], excluded_tag_ids: &[i64],
+    ) -> CoreResult<GraphData> {
+        let root = self.require_root()?;
+        let scope = match path {
+            Some(path) => paths::canonicalize_within_root(&root, path)?,
+            None => root.clone(),
+        };
+        if !scope.is_dir() {
+            return Err(CoreError::InvalidPath(format!("graph scope is not a directory: {}", scope.display())));
+        }
+        let settings = self.get_settings()?;
+        services::graph::analyze_tags_graph(
+            &self.active_db_path()?, &root, &scope, advanced, tag_ids, excluded_tag_ids,
+            &patterns::parse_patterns(&settings.exclusion_dir_patterns),
+            &patterns::parse_patterns(&settings.exclusion_file_patterns),
+        )
     }
 
     pub fn analyze_similarity_graph(

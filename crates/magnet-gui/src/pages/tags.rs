@@ -1,8 +1,8 @@
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{
-    ActiveTheme, Colorize, Disableable, IconName, IndexPath, Sizable, WindowExt,
+    ActiveTheme, Colorize, Disableable, Icon, IconName, IndexPath, Selectable, Sizable, WindowExt,
     alert::Alert,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonGroup, ButtonVariants},
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     label::Label,
     list::ListItem,
@@ -20,6 +20,14 @@ use std::{
     sync::Arc,
 };
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PopularLayout {
+    Descending,
+    Ascending,
+    Cloud,
+    MixedCloud,
+}
+
 pub struct TagsPage {
     core: Option<Arc<MagnetCore>>,
     related: Entity<super::browser::BrowserPage>,
@@ -33,6 +41,7 @@ pub struct TagsPage {
     unfiltered_items: Option<HashMap<i64, TreeItem>>,
     _filter_subscription: Option<Subscription>,
     selected: Option<i64>,
+    popular_layout: PopularLayout,
     parent: Option<i64>,
     name: Entity<InputState>,
     color: Entity<InputState>,
@@ -46,6 +55,38 @@ pub struct TagsPage {
 }
 
 impl TagsPage {
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    pub(crate) fn menu_command(
+        &mut self,
+        command: crate::menu::Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::menu::Command as C;
+        if window.has_active_dialog(cx) || window.has_active_sheet(cx) {
+            return;
+        }
+        match command {
+            C::CreateTag => self.open_create(None, window, cx),
+            C::CreateChildTag => {
+                if let Some(id) = self.selected {
+                    self.open_create(Some(id), window, cx);
+                }
+            }
+            C::DeleteTag => {
+                if let Some(id) = self.selected {
+                    self.open_delete(id, window, cx);
+                }
+            }
+            C::ExpandTags => self.set_all_branches(true, cx),
+            C::CollapseTags => self.set_all_branches(false, cx),
+            _ => {}
+        }
+    }
+
     pub(crate) fn menu_history(&mut self, undo: bool, cx: &mut Context<Self>) {
         if (undo && self.can_undo) || (!undo && self.can_redo) {
             self.action(if undo { "undo" } else { "redo" }, cx);
@@ -58,8 +99,23 @@ impl TagsPage {
         let unused = self.nodes.iter().filter(|node| node.tag.file_link_count == 0).count();
         let links: usize = self.nodes.iter().map(|node| node.tag.file_link_count as usize).sum();
         let mut popular: Vec<_> = self.nodes.iter().filter(|node| node.tag.file_link_count > 0).collect();
-        popular.sort_by_key(|node| std::cmp::Reverse(node.tag.file_link_count));
-        let max_usage = popular.first().map_or(1, |node| node.tag.file_link_count);
+        let max_usage = popular.iter().map(|node| node.tag.file_link_count).max().unwrap_or(1);
+        popular.sort_by(|a, b| {
+            if self.popular_layout == PopularLayout::MixedCloud {
+                // Sort by a stable hash of the tag ID to mix sizes without
+                // reshuffling the cloud on each render.
+                let order = |id: i64| {
+                    let mut x = id as u64;
+                    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+                    x ^ (x >> 31)
+                };
+                return order(a.tag.id).cmp(&order(b.tag.id)).then_with(|| a.tag.id.cmp(&b.tag.id));
+            }
+            let count = a.tag.file_link_count.cmp(&b.tag.file_link_count);
+            let count = if self.popular_layout == PopularLayout::Ascending { count } else { count.reverse() };
+            count.then_with(|| a.tag.name.cmp(&b.tag.name))
+        });
         div()
             .id("tag-library-overview")
             .size_full()
@@ -68,11 +124,31 @@ impl TagsPage {
             .flex()
             .flex_col()
             .gap_3()
-            .child(super::section_label("Tag overview"))
+            .child(super::section_label("Tag Overview"))
             .child(format!("{} tags · {} unused · {} file links", self.nodes.len(), unused, links))
             .child(div().text_size(px(super::typography(cx).secondary as f32)).text_color(cx.theme().muted_foreground).child("Select a tag to browse its files."))
             .child(Separator::horizontal())
-            .child(super::section_label("Most used"))
+            .child(div().flex().items_center().justify_between()
+                .child(super::section_label("Most Used"))
+                .child(ButtonGroup::new("popular-layout").outline().compact().multiple(false)
+                    .children([
+                        (PopularLayout::Descending, "Descending", "icons/list-sort-descending.svg"),
+                        (PopularLayout::Ascending, "Ascending", "icons/list-sort-ascending.svg"),
+                        (PopularLayout::Cloud, "Tag Cloud", "icons/tags.svg"),
+                        (PopularLayout::MixedCloud, "Mixed Tag Cloud", "icons/layout-grid.svg"),
+                    ].into_iter().enumerate().map(|(index, (layout, label, icon))| {
+                        Button::new(("popular-layout", index as u64))
+                            .selected(self.popular_layout == layout)
+                            .icon(Icon::default().path(icon)).tooltip(label).accessibility_label(label)
+                    }))
+                    .on_click(cx.listener(|page, selected: &Vec<usize>, _, cx| {
+                        if let Some(&index) = selected.first() {
+                            if let Some(layout) = [PopularLayout::Descending, PopularLayout::Ascending, PopularLayout::Cloud, PopularLayout::MixedCloud].get(index) {
+                                page.popular_layout = *layout;
+                                cx.notify();
+                            }
+                        }
+                    }))))
             .child(
                 div().flex().flex_wrap().items_center().gap_1()
                     .children(popular.into_iter().map(|node| {
@@ -82,7 +158,9 @@ impl TagsPage {
                         let usage = (node.tag.file_link_count as f32).ln_1p()
                             / (max_usage as f32).ln_1p();
                         let level = (usage * 4.).round().clamp(0., 4.) as usize;
-                        let scale = [1.0, 1.15, 1.3, 1.45, 1.6][level];
+                        let scale = if matches!(self.popular_layout, PopularLayout::Cloud | PopularLayout::MixedCloud) {
+                            [1.0, 1.15, 1.3, 1.45, 1.6][level]
+                        } else { 1.0 };
                         div().mr_3().child(Button::new(("popular-tag", id as u64))
                             .ghost().compact().small().h_auto().p_0()
                             .accessibility_label(format!("{} · {} files", node.tag.name, node.tag.file_link_count))
@@ -93,6 +171,7 @@ impl TagsPage {
                                     .child(super::tag_tree_count(node.tag.file_link_count, cx.theme().muted_foreground, cx)),
                             )
                             .on_click(cx.listener(move |page, _, window, cx| page.select(id, window, cx))))
+                            .into_any_element()
                     })),
             )
             .into_any_element()
@@ -110,11 +189,12 @@ impl TagsPage {
             .flex()
             .flex_col()
             .gap_2()
+            .text_size(px(super::typography(cx).ui as f32))
             .when_none(&selected, |el| {
                 el.child("Select a tag to view its details.")
             })
             .when_some(selected, |el, node| {
-                el.child(super::tag_chip(&node.tag.name, node.tag.color.as_deref()))
+                el.child(div().flex().items_start().child(super::tag_chip(&node.tag.name, node.tag.color.as_deref())))
                     .child(format!("Linked files: {}", node.tag.file_link_count))
                     .child(format!(
                         "Parent: {}",
@@ -171,6 +251,7 @@ impl TagsPage {
             unfiltered_items: None,
             _filter_subscription: None,
             selected: None,
+            popular_layout: PopularLayout::Cloud,
             parent: None,
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Tag name")),
             color,
@@ -1093,10 +1174,12 @@ impl Render for TagsPage {
                                                 entry.is_folder().then(|| entry.is_expanded()),
                                                 ("tag-toggle", id as u64),
                                                 false,
-                                                move |_, _, cx| {
-                                                    cx.stop_propagation();
+                                                1.,
+                                                move |expand_only, cx| {
                                                     let _ = toggle.update(cx, |page, cx| {
-                                                        page.toggle_branch(id, cx)
+                                                        if !expand_only || page.tree_items.get(&id).is_some_and(|item| !item.is_expanded()) {
+                                                            page.toggle_branch(id, cx)
+                                                        }
                                                     });
                                                 },
                                             ))

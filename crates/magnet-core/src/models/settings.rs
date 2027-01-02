@@ -33,6 +33,22 @@ fn default_browser_view() -> String {
     "list".into()
 }
 
+fn default_image_extensions() -> String {
+    "jpg, jpeg, png, gif, webp, bmp, ico, svg, avif, heic, heif".into()
+}
+
+fn default_video_extensions() -> String {
+    "mp4, mov, mkv, webm".into()
+}
+
+/// Accept comma, space or newline separated extensions, with optional leading dots.
+pub fn extension_set(value: &str) -> std::collections::HashSet<String> {
+    value.split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .map(|part| part.trim_start_matches('.').to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect()
+}
+
 /// Graph node fills, stored as RGB hex colors for each theme.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -76,7 +92,7 @@ pub struct GraphDisplaySettings {
     pub animate_layout: bool,
     /// Higher values make the layout transition finish sooner.
     pub animation_speed: u32,
-    /// "type", "tag", "folder", or "cluster".
+    /// "type", "tag", or "folder".
     pub color_mode: String,
 }
 
@@ -105,11 +121,29 @@ impl Default for GraphDisplaySettings {
     }
 }
 
+pub const DEFAULT_MCP_PORT: u16 = 48761;
+
+fn default_mcp_port() -> u16 { DEFAULT_MCP_PORT }
+
 /// Persisted per-library application preferences.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub language: String,
+    #[serde(default = "default_image_extensions")]
+    pub image_extensions: String,
+    #[serde(default = "default_video_extensions")]
+    pub video_extensions: String,
+    #[serde(default)]
+    pub mcp_enabled: bool,
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
+    #[serde(default)]
+    pub mcp_allow_images: bool,
+    #[serde(default)]
+    pub mcp_allow_tag_writes: bool,
+    #[serde(default)]
+    pub mcp_allow_tabs: bool,
     /// Maximum link distance in the local graph (1 through 3).
     #[serde(default = "default_local_graph_depth")]
     pub local_graph_depth: u32,
@@ -117,6 +151,12 @@ pub struct AppSettings {
     pub typography: TypographySettings,
     #[serde(default = "default_browser_view")]
     pub default_browser_view: String,
+    /// Named dock layout used for new Browser tabs; empty uses the built-in layout.
+    #[serde(default)]
+    pub default_browser_layout: String,
+    /// Named dock layout used when opening Graph; empty uses the built-in layout.
+    #[serde(default)]
+    pub default_graph_layout: String,
     pub metadata_sync_mode: String,
     pub graph_color_preset: String,
     #[serde(default)]
@@ -127,6 +167,8 @@ pub struct AppSettings {
     pub watch_spike_notification_mode: String,
     pub snapshot_retention_count: i64,
     pub safety_lock_enabled: bool,
+    #[serde(default = "default_true")]
+    pub confirm_partial_tag_apply: bool,
     #[serde(default = "default_true")]
     pub suggestions_include_root_tags: bool,
     #[serde(default = "default_suggestions_count")]
@@ -150,9 +192,18 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: "en".to_string(),
+            image_extensions: default_image_extensions(),
+            video_extensions: default_video_extensions(),
+            mcp_enabled: false,
+            mcp_port: DEFAULT_MCP_PORT,
+            mcp_allow_images: false,
+            mcp_allow_tag_writes: false,
+            mcp_allow_tabs: false,
             local_graph_depth: default_local_graph_depth(),
             typography: TypographySettings::default(),
             default_browser_view: default_browser_view(),
+            default_browser_layout: String::new(),
+            default_graph_layout: String::new(),
             metadata_sync_mode: "db_only".to_string(),
             graph_color_preset: "default".to_string(),
             graph_node_colors: GraphNodeColors::default(),
@@ -161,6 +212,7 @@ impl Default for AppSettings {
             watch_spike_notification_mode: "silent".to_string(),
             snapshot_retention_count: 20,
             safety_lock_enabled: false,
+            confirm_partial_tag_apply: true,
             suggestions_include_root_tags: true,
             suggestions_max_count: default_suggestions_count(),
             reanalysis_trigger_mode: "idle".to_string(),

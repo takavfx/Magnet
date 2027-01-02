@@ -225,6 +225,18 @@ impl Render for TagPicker {
             .iter()
             .any(|t| t.name.eq_ignore_ascii_case(&query));
         div()
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let modifiers = event.keystroke.modifiers;
+                let command = if cx.platform_info().is_mac() { modifiers.platform } else { modifiers.control };
+                if event.keystroke.key == "enter" && command && !modifiers.shift && !modifiers.alt
+                    && !(if cx.platform_info().is_mac() { modifiers.control } else { modifiers.platform })
+                {
+                    cx.stop_propagation();
+                    if !event.is_held && !this.coverage_error {
+                        this.apply(window, cx);
+                    }
+                }
+            }))
             .size_full()
             .min_h_0()
             .flex()
@@ -297,6 +309,8 @@ impl Render for TagPicker {
                             let check_name = name.clone();
                             ListItem::new(ix)
                                 .justify_start()
+                                .min_h(super::TAG_TREE_ROW_HEIGHT)
+                                .py_0()
                                 .pl(px(8. + 16. * entry.depth() as f32))
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
@@ -311,26 +325,19 @@ impl Render for TagPicker {
                                         .items_center()
                                         .gap_1()
                                         .child(
-                                            div()
-                                                .id(("pick-toggle", ix))
-                                                .w(px(16.))
-                                                .flex_shrink_0()
-                                                .when(entry.is_folder(), |el| {
-                                                    el.cursor_pointer().on_click(move |_, _, cx| {
-                                                        cx.stop_propagation();
-                                                        if let Some(id) = id {
-                                                            let _ =
-                                                                toggle.update(cx, |picker, cx| {
-                                                                    picker.toggle_branch(id, cx)
-                                                                });
-                                                        }
-                                                    })
-                                                })
-                                                .child(if entry.is_folder() {
-                                                    if entry.is_expanded() { "▾" } else { "▸" }
-                                                } else {
-                                                    " "
-                                                }),
+                                            super::tree_toggle(
+                                                ("pick-toggle", id.unwrap_or_default() as u64),
+                                                entry.is_folder().then(|| entry.is_expanded()),
+                                                move |expand_only, cx| {
+                                                    if let Some(id) = id {
+                                                        let _ = toggle.update(cx, |picker, cx| {
+                                                            if !expand_only || picker.items.get(&id).is_some_and(|item| !item.is_expanded()) {
+                                                                picker.toggle_branch(id, cx);
+                                                            }
+                                                        });
+                                                    }
+                                                },
+                                            ),
                                         )
                                         .child(
                                             div()

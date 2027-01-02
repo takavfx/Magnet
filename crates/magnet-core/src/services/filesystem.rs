@@ -140,38 +140,46 @@ pub fn search_index_excluding(
         });
         return Ok(entries);
     }
-    let mut stmt = conn.prepare(
-        "SELECT f.path, f.name, f.size, f.mtime FROM files f
-         LEFT JOIN file_sync_state s ON s.file_id = f.id
-         WHERE f.kind = 'file' AND s.missing_since IS NULL
-         AND substr(f.path, 1, length(?1)) = ?1",
-    )?;
-    let rows = stmt.query_map([prefix], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, Option<i64>>(2)?
-                .and_then(|v| u64::try_from(v).ok()),
-            row.get::<_, Option<i64>>(3)?
-                .and_then(|v| u64::try_from(v).ok()),
-        ))
-    })?;
     let mut entries = Vec::new();
-    for row in rows {
-        let (path, name, size, modified_unix_secs) = row?;
-        if excluded.contains(&path)
-            || !name.to_lowercase().contains(&needle)
-            || tagged.as_ref().is_some_and(|paths| !paths.contains(&path))
-        {
-            continue;
+    let select = "SELECT f.path, f.name, f.size, f.mtime FROM files f
+         LEFT JOIN file_sync_state s ON s.file_id = f.id
+         WHERE f.kind = 'file' AND s.missing_since IS NULL";
+    let mut collect = |sql: &str, args: Vec<&str>| -> CoreResult<()> {
+        let mut stmt = conn.prepare(sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            if !path.starts_with(&prefix) || excluded.contains(&path) || !name.to_lowercase().contains(&needle) {
+                continue;
+            }
+            entries.push(FileEntry {
+                path: paths.decode(&path)?.to_string_lossy().into_owned(),
+                name,
+                kind: FileKind::File,
+                size: row.get::<_, Option<i64>>(2)?.and_then(|v| u64::try_from(v).ok()),
+                modified_unix_secs: row.get::<_, Option<i64>>(3)?.and_then(|v| u64::try_from(v).ok()),
+            });
         }
-        entries.push(FileEntry {
-            path: paths.decode(&path)?.to_string_lossy().into_owned(),
-            name,
-            kind: FileKind::File,
-            size,
-            modified_unix_secs,
-        });
+        Ok(())
+    };
+    if let Some(tagged) = &tagged {
+        // Look up matching files by the unique path index instead of scanning
+        // the entire library for every tag change.
+        let candidates: Vec<&str> = tagged.iter().filter(|p| p.starts_with(&prefix)).map(String::as_str).collect();
+        for chunk in candidates.chunks(400) {
+            let sql = format!("{select} AND f.path IN ({})", vec!["?"; chunk.len()].join(","));
+            collect(&sql, chunk.to_vec())?;
+        }
+    } else if prefix.is_empty() {
+        collect(select, Vec::new())?;
+    } else {
+        // prefix() ends in a path separator; its next ASCII character is
+        // the exclusive upper bound for all paths below this directory.
+        let mut upper = prefix.clone();
+        let separator = upper.pop().unwrap();
+        upper.push(char::from_u32(separator as u32 + 1).unwrap());
+        collect(&format!("{select} AND f.path >= ?1 AND f.path < ?2"), vec![&prefix, &upper])?;
     }
     entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
     Ok(entries)
@@ -262,6 +270,11 @@ pub fn browse_subfolders(
     excluded_tag_ids: &[i64],
     filter_mode: TagFilterMode,
 ) -> CoreResult<Vec<FileEntry>> {
+    if !selected_tag_ids.is_empty() {
+        // Tag filters operate on indexed files. Walking the filesystem first
+        // can block on every directory of an external library.
+        return search_index_excluding(root, db_path, path, search, selected_tag_ids, excluded_tag_ids, filter_mode);
+    }
     let directory = match path {
         Some(raw) => canonicalize_within_root(root, raw)?,
         None => root.to_path_buf(),
@@ -591,6 +604,8 @@ fn image_mime_by_extension(ext: &str) -> Option<&'static str> {
         "bmp" => Some("image/bmp"),
         "svg" => Some("image/svg+xml"),
         "avif" => Some("image/avif"),
+        "heic" => Some("image/heic"),
+        "heif" => Some("image/heif"),
         "ico" => Some("image/x-icon"),
         _ => None,
     }

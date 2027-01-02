@@ -3,13 +3,13 @@ use crate::error::{CoreError, CoreResult};
 use crate::patterns::{parse_patterns, should_exclude_path};
 use crate::portable::{LibraryPaths, files_directory, identity};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 use std::thread;
@@ -20,31 +20,56 @@ const BATCH_SIZE: usize = 128;
 /// One worker per Core. Jobs are persisted in each library's local database.
 #[derive(Debug)]
 pub struct ScanWorker {
-    sender: mpsc::Sender<(PathBuf, Option<Arc<File>>)>,
+    sender: mpsc::Sender<(PathBuf, Option<Arc<File>>, Maintenance)>,
     stopping: Arc<AtomicBool>,
+    visible_generation: Arc<AtomicU64>,
+    maintenance_status: Arc<Mutex<HashMap<PathBuf, String>>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Maintenance { Wake, Rebuild, Clear, Visible(u64, PathBuf, Vec<String>) }
 
 impl Default for ScanWorker {
     fn default() -> Self {
-        let (sender, receiver) = mpsc::channel::<(PathBuf, Option<Arc<File>>)>();
+        let (sender, receiver) = mpsc::channel::<(PathBuf, Option<Arc<File>>, Maintenance)>();
         let stopping = Arc::new(AtomicBool::new(false));
         let stop = stopping.clone();
+        let visible_generation = Arc::new(AtomicU64::new(0));
+        let generation = visible_generation.clone();
+        let maintenance_status = Arc::new(Mutex::new(HashMap::new()));
+        let statuses = maintenance_status.clone();
         thread::spawn(move || {
             let mut recovered = HashSet::new();
-            while let Ok((db, _lease)) = receiver.recv() {
+            while let Ok((db, _lease, maintenance)) = receiver.recv() {
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
+                // Scroll and filter changes can enqueue many obsolete viewports.
+                // Discard them before opening SQLite or running recovery work.
+                if let Maintenance::Visible(id, _, _) = &maintenance
+                    && generation.load(Ordering::Relaxed) != *id { continue; }
                 let result = (|| -> CoreResult<()> {
                     let mut conn = open_library_connection(&db)?;
+                    let first_open = !recovered.contains(&db);
                     if !recovered.contains(&db) {
                         // This worker assumes one Magnet process owns a library database.
                         conn.execute_batch(
                             "UPDATE scan_jobs SET status = 'queued', files_seen = 0 WHERE status = 'running';
                              UPDATE scan_jobs SET status = 'cancelled' WHERE status = 'cancel_requested';
-                             UPDATE reanalysis_queue SET status = 'queued' WHERE event_kind = 'image_thumbnail' AND status = 'running';"
+                             DELETE FROM reanalysis_queue WHERE event_kind IN ('image_thumbnail', 'video_thumbnail') AND status IN ('queued', 'running');"
                         )?;
                         recovered.insert(db.clone());
+                    }
+                    if maintenance == Maintenance::Clear {
+                        return super::analysis::clear_thumbnails(&mut conn, &db);
+                    }
+                    if maintenance == Maintenance::Rebuild {
+                        super::analysis::schedule_thumbnails(&conn, &db, true)?;
+                    }
+                    if let Maintenance::Visible(id, root, paths) = &maintenance {
+                        if generation.load(Ordering::Relaxed) != *id { return Ok(()); }
+                        conn.execute("DELETE FROM reanalysis_queue WHERE event_kind IN ('image_thumbnail','video_thumbnail') AND status = 'queued'", [])?;
+                        super::analysis::schedule_visible(&mut conn, &db, root, paths)?;
                     }
                     loop {
                         if stop.load(Ordering::Relaxed) {
@@ -82,24 +107,66 @@ impl Default for ScanWorker {
                             params![id, status, error, unix_now()],
                         )?;
                     }
-                    super::analysis::drain(&mut conn, &db, &stop)?;
+                    match &maintenance {
+                        Maintenance::Visible(id, _, _) => super::analysis::drain_while(&mut conn, &db, &stop,
+                            || generation.load(Ordering::Relaxed) == *id)?,
+                        Maintenance::Rebuild => super::analysis::drain(&mut conn, &db, &stop)?,
+                        _ => {}
+                    }
+                    if first_open || maintenance == Maintenance::Rebuild {
+                        super::analysis::clean_legacy_thumbnails(&conn, &db)?;
+                    }
                     Ok(())
                 })();
+                if matches!(maintenance, Maintenance::Rebuild | Maintenance::Clear) && let Ok(mut status) = statuses.lock() {
+                    let message = match &result {
+                        Ok(()) if maintenance == Maintenance::Rebuild => {
+                            let failed = open_library_connection(&db).ok().and_then(|conn| conn.query_row(
+                                "SELECT COUNT(*) FROM reanalysis_queue q WHERE q.event_kind IN ('image_thumbnail','video_thumbnail')
+                                 AND q.status = 'failed' AND NOT EXISTS (SELECT 1 FROM reanalysis_queue newer
+                                   WHERE newer.path = q.path AND newer.event_kind = q.event_kind AND newer.id > q.id)",
+                                [], |r| r.get::<_, i64>(0),
+                            ).ok()).unwrap_or(0);
+                            if failed > 0 { format!("Thumbnail rebuild finished; {failed} files failed.") }
+                            else { "Thumbnail rebuild completed.".to_string() }
+                        }
+                        Ok(()) => "Thumbnail cache cleared.".to_string(),
+                        Err(e) => format!("Thumbnail operation failed: {e}"),
+                    };
+                    status.insert(db.clone(), message);
+                }
                 // A failed database open leaves the durable job available for the next wake.
                 if let Err(error) = result {
                     eprintln!("Magnet scan worker: {error}");
                 }
             }
         });
-        Self { sender, stopping }
+        Self { sender, stopping, visible_generation, maintenance_status }
     }
 }
 
 impl ScanWorker {
+    pub(crate) fn visible_thumbnails(&self, db: PathBuf, lease: Option<Arc<File>>, root: PathBuf, paths: Vec<String>) -> CoreResult<()> {
+        let generation = self.visible_generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.sender.send((db, lease, Maintenance::Visible(generation, root, paths)))
+            .map_err(|_| CoreError::OperationBlocked("scan worker stopped".into()))
+    }
     pub(crate) fn wake(&self, db: PathBuf, lease: Option<Arc<File>>) -> CoreResult<()> {
         self.sender
-            .send((db, lease))
+            .send((db, lease, Maintenance::Wake))
             .map_err(|_| CoreError::OperationBlocked("scan worker stopped".into()))
+    }
+
+    pub(crate) fn thumbnails(&self, db: PathBuf, lease: Option<Arc<File>>, clear: bool) -> CoreResult<()> {
+        self.maintenance_status.lock().map_err(|_| CoreError::LockPoisoned("thumbnail status"))?
+            .insert(db.clone(), "Thumbnail operation requested.".into());
+        self.sender.send((db, lease, if clear { Maintenance::Clear } else { Maintenance::Rebuild }))
+            .map_err(|_| CoreError::OperationBlocked("scan worker stopped".into()))
+    }
+
+    pub(crate) fn thumbnail_status(&self, db: &Path) -> CoreResult<Option<String>> {
+        Ok(self.maintenance_status.lock().map_err(|_| CoreError::LockPoisoned("thumbnail status"))?
+            .get(db).cloned())
     }
 }
 
@@ -108,7 +175,7 @@ impl Drop for ScanWorker {
         // Do not block the UI on a potentially slow network filesystem call.
         self.stopping.store(true, Ordering::Relaxed);
         // Wake the receiver so it can exit after observing the stop flag.
-        let _ = self.sender.send((PathBuf::new(), None));
+        let _ = self.sender.send((PathBuf::new(), None, Maintenance::Wake));
     }
 }
 
@@ -320,9 +387,6 @@ fn save_batch(
                 |r| r.get(0),
             )?;
             sync.execute(params![file_id, now, id])?;
-            if super::analysis::is_supported(item.ext.as_deref()) {
-                super::analysis::enqueue(&tx, file_id, &key)?;
-            }
         }
     }
     tx.execute(

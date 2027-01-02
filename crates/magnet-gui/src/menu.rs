@@ -3,6 +3,9 @@ use gpui_kit::gpui::*;
 
 use crate::pages::{Page, browser::BrowserView};
 
+#[path = "shortcuts.rs"]
+pub(crate) mod shortcuts;
+
 macro_rules! commands {
     ($($name:ident),* $(,)?) => {
         actions!(magnet_menu, [$($name),*]);
@@ -13,17 +16,37 @@ macro_rules! commands {
         fn register(cx: &mut App) {
             $(cx.on_action(|_: &$name, cx| dispatch(cx, Command::$name));)*
         }
+
+        pub(crate) fn workspace_actions(
+            root: Div,
+            cx: &mut Context<crate::app::AppRoot>,
+        ) -> Div {
+            let root = root
+                .on_action(cx.listener(|app, _: &Undo, window, cx| app.handle_menu(Command::Undo, window, cx)))
+                .on_action(cx.listener(|app, _: &Redo, window, cx| app.handle_menu(Command::Redo, window, cx)))
+                .on_action(cx.listener(|app, _: &SelectAll, window, cx| app.handle_menu(Command::SelectAll, window, cx)))
+                .on_action(cx.listener(|app, _: &RefreshFunctionKey, window, cx| app.handle_menu(Command::Refresh, window, cx)));
+            $(let root = root.on_action(cx.listener(|app, _: &$name, window, cx| {
+                app.handle_menu(Command::$name, window, cx);
+            }));)*
+            root
+        }
     };
 }
 
 commands!(
-    About, Settings, Hide, HideOthers, ShowAll, NewTab, OpenFolder, CloseTab,
+    About, Settings, Hide, HideOthers, ShowAll, NewTab, OpenFolder, CloseTab, ReopenClosedTab,
     Refresh, TagManager, ScanLibrary, Icons, List, Gallery, ToggleSidebar,
     ToggleInformation, Graph, Layouts, Back, Forward, Parent, GoToFolder,
     Minimize, Zoom, BringAllToFront, Help, Shortcuts, LibraryInfo,
+    ApplyTags, OpenSelected, OpenSelectedTab, MoveFiles, TrashFiles, DeselectFiles,
+    ToggleTagFilters, ClearTagFilters, IncludeSubfolders, BookmarkFolder,
+    NextBrowserTab, PreviousBrowserTab, GraphZoomIn, GraphZoomOut, GraphResetZoom,
+    CreateTag, CreateChildTag, DeleteTag, ExpandTags, CollapseTags,
 );
 
 actions!(magnet_app, [Quit]);
+actions!(magnet_menu, [RefreshFunctionKey]);
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct State {
@@ -37,7 +60,22 @@ pub(crate) struct State {
     pub has_library: bool,
     pub scanning: bool,
     pub can_close: bool,
+    pub can_reopen: bool,
     pub settings_window: bool,
+    pub selected_files: usize,
+    pub has_tag_filters: bool,
+    pub selected_tag: bool,
+    pub browser_tabs: usize,
+}
+
+pub(crate) fn settings_actions(root: Div) -> Div {
+    root.on_action(|_: &CloseTab, window, _| window.remove_window())
+        .on_action(|_: &Minimize, window, _| window.minimize_window())
+        .on_action(|_: &Zoom, window, _| window.zoom_window())
+        .on_action(|_: &About, window, cx| crate::app::show_menu_dialog(Command::About, None, window, cx))
+        .on_action(|_: &Help, window, cx| crate::app::show_menu_dialog(Command::Help, None, window, cx))
+        .on_action(|_: &Shortcuts, window, cx| crate::app::show_menu_dialog(Command::Shortcuts, None, window, cx))
+        .on_action(|_: &Settings, window, _| window.activate_window())
 }
 
 #[derive(Default)]
@@ -67,20 +105,30 @@ fn menus(s: State) -> Vec<Menu> {
         I::action("Settings…", Settings),
         I::separator(),
         I::os_submenu("Services", SystemMenuType::Services),
+        #[cfg(target_os = "macos")]
         I::separator(),
+        #[cfg(target_os = "macos")]
         I::action("Hide Magnet", Hide),
+        #[cfg(target_os = "macos")]
         I::action("Hide Others", HideOthers),
+        #[cfg(target_os = "macos")]
         I::action("Show All", ShowAll),
         I::separator(),
         I::action("Quit Magnet", Quit),
     ]);
     let file = Menu::new("File").items([
         I::action("New Browser Tab", NewTab).disabled(!workspace),
-        I::action("Open Folder…", OpenFolder).disabled(!browser || !s.has_library),
+        I::action("Open Folder…", OpenFolder).disabled(!workspace || !s.has_library),
         I::action("Close Tab", CloseTab).disabled(!s.can_close),
+        I::action("Reopen Closed Tab", ReopenClosedTab).disabled(!workspace || !s.can_reopen),
         I::separator(),
-        I::action("Refresh", Refresh).disabled(!browser && !graph),
-        I::action("Scan Library", ScanLibrary).disabled(!browser || !s.has_library || s.scanning),
+        I::action("Open in New Tab", OpenSelectedTab).disabled(!browser || s.selected_files != 1),
+        I::action("Open in Default App", OpenSelected).disabled(!browser || s.selected_files != 1),
+        I::action("Move Files…", MoveFiles).disabled(!browser || s.selected_files == 0),
+        I::action("Move to Trash…", TrashFiles).disabled(!browser || s.selected_files == 0),
+        I::separator(),
+        I::action("Refresh", Refresh).disabled(!workspace),
+        I::action("Scan Library", ScanLibrary).disabled(!workspace || !s.has_library || s.scanning),
         I::separator(),
         I::action("Tag Manager", TagManager).disabled(!workspace),
     ]);
@@ -102,12 +150,32 @@ fn menus(s: State) -> Vec<Menu> {
         I::action(if s.information { "Hide Information" } else { "Show Information" }, ToggleInformation).disabled(!workspace),
         I::action("Graph", Graph).disabled(!workspace).checked(graph),
         I::action("Layout Presets…", Layouts).disabled(!browser && !graph),
+        I::separator(),
+        I::action("Toggle Tag Filters", ToggleTagFilters).disabled(!browser),
+        I::action("Include Subfolders", IncludeSubfolders).disabled(!browser),
+        I::action("Graph Zoom In", GraphZoomIn).disabled(!graph),
+        I::action("Graph Zoom Out", GraphZoomOut).disabled(!graph),
+        I::action("Reset Graph Zoom", GraphResetZoom).disabled(!graph),
     ]);
     let navigate = Menu::new("Navigate").items([
         I::action("Back", Back).disabled(!browser || !s.can_back),
         I::action("Forward", Forward).disabled(!browser || !s.can_forward),
         I::action("Parent Folder", Parent).disabled(!browser || !s.can_up),
-        I::action("Go to Folder…", GoToFolder).disabled(!browser),
+        I::action("Go to Folder…", GoToFolder).disabled(!workspace || !s.has_library),
+        I::action("Next Browser Tab", NextBrowserTab).disabled(s.browser_tabs < 2 || !workspace),
+        I::action("Previous Browser Tab", PreviousBrowserTab).disabled(s.browser_tabs < 2 || !workspace),
+        I::action("Bookmark Folder", BookmarkFolder).disabled(!browser || !s.has_library),
+    ]);
+    let tags = Menu::new("Tags").items([
+        I::action("Apply Tags…", ApplyTags).disabled(!browser || s.selected_files == 0),
+        I::action("Clear Tag Filters", ClearTagFilters).disabled(!browser || !s.has_tag_filters),
+        I::action("Deselect Files", DeselectFiles).disabled(!browser || s.selected_files == 0),
+        I::separator(),
+        I::action("Create Tag…", CreateTag).disabled(s.page != Some(Page::Tags) || !workspace),
+        I::action("Create Child Tag…", CreateChildTag).disabled(!s.selected_tag || !workspace),
+        I::action("Delete Tag…", DeleteTag).disabled(!s.selected_tag || !workspace),
+        I::action("Expand Tag Tree", ExpandTags).disabled(s.page != Some(Page::Tags) || !workspace),
+        I::action("Collapse Tag Tree", CollapseTags).disabled(s.page != Some(Page::Tags) || !workspace),
     ]);
     let window = Menu::new("Window").items([
         I::action("Minimize", Minimize),
@@ -121,7 +189,7 @@ fn menus(s: State) -> Vec<Menu> {
         I::separator(),
         I::action("About Library", LibraryInfo).disabled(!s.has_library),
     ]);
-    vec![app, file, edit, view, navigate, window, help]
+    vec![app, file, edit, view, navigate, tags, window, help]
 }
 
 pub fn set_menu(cx: &mut App) {
@@ -129,23 +197,8 @@ pub fn set_menu(cx: &mut App) {
     cx.on_action(|_: &Undo, cx| dispatch(cx, Command::Undo));
     cx.on_action(|_: &Redo, cx| dispatch(cx, Command::Redo));
     cx.on_action(|_: &SelectAll, cx| dispatch(cx, Command::SelectAll));
+    cx.on_action(|_: &RefreshFunctionKey, cx| dispatch(cx, Command::Refresh));
     register(cx);
-    cx.bind_keys([
-        KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-,", Settings, None),
-        KeyBinding::new("cmd-t", NewTab, None),
-        KeyBinding::new("cmd-o", OpenFolder, None),
-        KeyBinding::new("cmd-w", CloseTab, None),
-        KeyBinding::new("cmd-r", Refresh, None),
-        KeyBinding::new("cmd-1", Icons, None),
-        KeyBinding::new("cmd-2", List, None),
-        KeyBinding::new("cmd-3", Gallery, None),
-        KeyBinding::new("cmd-[", Back, None),
-        KeyBinding::new("cmd-]", Forward, None),
-        KeyBinding::new("cmd-shift-g", GoToFolder, None),
-        KeyBinding::new("cmd-m", Minimize, None),
-        KeyBinding::new("cmd-h", Hide, None),
-        KeyBinding::new("cmd-alt-h", HideOthers, None),
-    ]);
+    shortcuts::initialize(cx);
     sync(State::default(), cx);
 }

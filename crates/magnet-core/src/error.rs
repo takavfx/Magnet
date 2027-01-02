@@ -24,6 +24,9 @@ pub enum CoreError {
     #[error("operation blocked: {0}")]
     OperationBlocked(String),
 
+    #[error("thumbnail extraction timed out")]
+    ThumbnailTimeout,
+
     #[error("tag hierarchy cycle detected")]
     CycleDetected,
 

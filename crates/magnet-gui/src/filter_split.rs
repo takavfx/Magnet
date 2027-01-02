@@ -22,13 +22,13 @@ impl FilterSplit {
     pub fn record(&mut self, width: Pixels) {
         let width = width.as_f32();
         if width.is_finite() {
-            self.width = width.clamp(140., 420.);
+            self.width = width.clamp(180., 480.);
         }
     }
 
     pub fn restore(&mut self, width: Option<f32>) {
         if let Some(width) = width.filter(|width| width.is_finite()) {
-            self.width = width.clamp(140., 420.);
+            self.width = width.clamp(180., 480.);
             // The resize group keeps its own state under its element ID.
             self.revision = self.revision.wrapping_add(1);
         }

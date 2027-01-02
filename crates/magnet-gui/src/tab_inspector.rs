@@ -338,6 +338,12 @@ pub(crate) struct TabInspectorState {
     pub visible: bool,
     #[serde(default)]
     pub filter_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_collapsed: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_sidebar_visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow_tag_sidebar_visible: Option<bool>,
 }
 
 impl TabInspectorState {

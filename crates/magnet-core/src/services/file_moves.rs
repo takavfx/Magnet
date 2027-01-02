@@ -69,7 +69,7 @@ fn update_index(tx: &Transaction<'_>, intent: &MoveIntent) -> CoreResult<()> {
         "UPDATE files SET path = ?2 WHERE id = ?1",
         params![intent.id, intent.to],
     )?;
-    tx.execute("UPDATE reanalysis_queue SET path = ?2, updated_at = ?3 WHERE path = ?1 AND event_kind = 'image_thumbnail'",
+    tx.execute("UPDATE reanalysis_queue SET path = ?2, updated_at = ?3 WHERE path = ?1 AND event_kind IN ('image_thumbnail', 'video_thumbnail')",
         params![intent.from, intent.to, unix_now()])?;
     tx.execute("UPDATE file_sync_state SET missing_since = NULL, metadata_sync_status = 'synced' WHERE file_id = ?1", [intent.id])?;
     tx.execute("INSERT INTO operation_audit_log (event_type, detail_json, created_at) VALUES ('file_move', ?1, ?2)",
@@ -79,6 +79,7 @@ fn update_index(tx: &Transaction<'_>, intent: &MoveIntent) -> CoreResult<()> {
 
 /// Complete an interrupted rename before the library is scanned again.
 pub(crate) fn recover(root: &Path, db: &Path) -> CoreResult<()> {
+    super::file_trash::recover(root, db)?;
     let mut conn = open_library_connection(db)?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(json) = read_setting(&tx, INTENT)? else {

@@ -205,6 +205,79 @@ pub fn analyze_tag_paths_graph(
     Ok(graph)
 }
 
+/// Show tags as nodes, with hierarchy and shared-file counts as separate links.
+pub fn analyze_tags_graph(
+    db_path: &Path, root: &Path, scope: &Path, advanced: bool,
+    included: &[i64], excluded: &[i64], excluded_dirs: &[String], excluded_files: &[String],
+) -> CoreResult<GraphData> {
+    let conn = open_library_connection(db_path)?;
+    let paths = LibraryPaths::load(&conn, root)?;
+    let mut nodes = HashMap::new();
+    let mut edges = HashMap::new();
+    let mut counts = HashMap::<String, u32>::new();
+    let mut stmt = conn.prepare(
+        "SELECT f.id, f.path, t.id, t.name FROM files f
+         JOIN file_tags ft ON ft.file_id = f.id JOIN tags t ON t.id = ft.tag_id
+         LEFT JOIN file_sync_state s ON s.file_id = f.id
+         WHERE f.kind = 'file' AND s.missing_since IS NULL
+         ORDER BY f.id, t.id"
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut current = None;
+    let mut group = Vec::<(i64, String)>::new();
+    let mut in_scope = false;
+    let mut flush = |group: &mut Vec<(i64, String)>, in_scope: bool| {
+        if in_scope && (included.is_empty() || group.iter().any(|(id, _)| included.contains(id)))
+            && !group.iter().any(|(id, _)| excluded.contains(id))
+        {
+            for (id, name) in group.iter() {
+                let key = format!("tag:{id}");
+                nodes.entry(key.clone()).or_insert_with(|| GraphNode {
+                    id: key.clone(), label: name.clone(), node_type: "tag".into(), depth: None, weight: 0,
+                });
+                *counts.entry(key).or_default() += 1;
+            }
+            for (i, (a, _)) in group.iter().enumerate() {
+                for (b, _) in &group[i + 1..] {
+                    increment_edge(&mut edges, format!("tag:{a}"), format!("tag:{b}"), "tag-cooccurrence");
+                }
+            }
+        }
+        group.clear();
+    };
+    while let Some(row) = rows.next()? {
+        let file_id: i64 = row.get(0)?;
+        if current != Some(file_id) {
+            flush(&mut group, in_scope);
+            current = Some(file_id);
+            let path = paths.decode(&row.get::<_, String>(1)?)?;
+            in_scope = path.starts_with(scope) && !should_exclude_path(&path, excluded_dirs, excluded_files);
+        }
+        group.push((row.get(2)?, row.get(3)?));
+    }
+    flush(&mut group, in_scope);
+    drop(flush);
+    // Include unused tags in the unfiltered library view.
+    if scope == root && included.is_empty() && excluded.is_empty() {
+        let mut tags = conn.prepare("SELECT id, name FROM tags")?;
+        for row in tags.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+            let (id, name) = row?;
+            let key = format!("tag:{id}");
+            nodes.entry(key.clone()).or_insert(GraphNode { id: key, label: name, node_type: "tag".into(), depth: None, weight: 0 });
+        }
+    }
+    include_tag_ancestors(&conn, &mut nodes).map_err(CoreError::GraphAnalysis)?;
+    add_tag_hierarchy_edges_within(&conn, &mut nodes, &mut edges).map_err(CoreError::GraphAnalysis)?;
+    if advanced {
+        apply_pagerank_weights(&mut nodes, &edges);
+    } else {
+        for (id, node) in &mut nodes { node.weight = counts.get(id).copied().unwrap_or(0); }
+    }
+    let mut graph = finalize_graph(nodes, edges, advanced);
+    graph.analysis_mode = if advanced { "tags-pagerank" } else { "tags" }.into();
+    Ok(graph)
+}
+
 /// Add sparse file similarity links to the tag and path graph. Each file
 /// contributes up to six neighbors; very common tags do not generate pairs.
 pub fn analyze_similarity_graph(

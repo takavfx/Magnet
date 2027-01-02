@@ -6,6 +6,7 @@ mod dock_icon;
 mod filter_split;
 mod layout_presets;
 mod menu;
+mod mcp;
 mod pages;
 mod tab_inspector;
 mod wizard;

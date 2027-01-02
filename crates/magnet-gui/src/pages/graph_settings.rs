@@ -145,7 +145,7 @@ impl Render for GraphSettingsDialog {
             );
         }
         let mut colors = div().flex().flex_wrap().gap_1();
-        for (index, mode) in ["type", "tag", "folder", "cluster"].into_iter().enumerate() {
+        for (index, mode) in ["type", "tag", "folder"].into_iter().enumerate() {
             let page = self.page.clone();
             colors = colors.child(
                 Button::new(("graph-color-mode", index))

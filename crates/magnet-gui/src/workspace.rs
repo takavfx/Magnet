@@ -73,11 +73,22 @@ impl WorkspacePanel {
     }
 
     pub(crate) fn inspector_state(&self, cx: &App) -> Option<TabInspectorState> {
+        let sidebar = self.tag_sidebar_state(cx);
         Some(TabInspectorState {
             layout: Some(self.inspector_layout(cx)?),
             visible: self.inspector_visible,
             filter_width: self.filter_width(cx),
+            sidebar_collapsed: None,
+            tag_sidebar_visible: sidebar.map(|s| s.0),
+            narrow_tag_sidebar_visible: sidebar.map(|s| s.1),
         })
+    }
+
+    fn tag_sidebar_state(&self, cx: &App) -> Option<(bool, bool)> {
+        match &self.content {
+            WorkspaceContent::Browser { page, .. } => Some(page.read(cx).tag_sidebar_state()),
+            _ => None,
+        }
     }
 
     fn inspector_layout(&self, cx: &App) -> Option<DockAreaState> {
@@ -122,8 +133,30 @@ impl WorkspacePanel {
             });
         }
         Self::restore_filter_width(&self.content, state.filter_width, cx);
+        if let WorkspaceContent::Browser { page, .. } = &self.content {
+            page.update(cx, |page, cx| page.restore_tag_sidebar(
+                state.tag_sidebar_visible, state.narrow_tag_sidebar_visible, cx,
+            ));
+        }
         cx.notify();
         true
+    }
+
+    /// Apply a preset before the inspector has been rendered, or to an existing inspector.
+    pub(crate) fn set_new_tab_layout(&mut self, state: TabInspectorState, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inspector.is_some() {
+            self.apply_inspector_state(state, window, cx);
+            return;
+        }
+        self.pending_layout = state.layout;
+        self.inspector_visible = state.visible;
+        Self::restore_filter_width(&self.content, state.filter_width, cx);
+        if let WorkspaceContent::Browser { page, .. } = &self.content {
+            page.update(cx, |page, cx| page.restore_tag_sidebar(
+                state.tag_sidebar_visible, state.narrow_tag_sidebar_visible, cx,
+            ));
+        }
+        cx.notify();
     }
 
     pub fn new(content: WorkspaceContent, cx: &mut Context<Self>) -> Self {
@@ -285,6 +318,9 @@ impl BasePanel for WorkspacePanel {
                 .or_else(|| self.pending_layout.clone()),
             visible: self.inspector_visible,
             filter_width: self.filter_width(cx),
+            sidebar_collapsed: None,
+            tag_sidebar_visible: self.tag_sidebar_state(cx).map(|s| s.0),
+            narrow_tag_sidebar_visible: self.tag_sidebar_state(cx).map(|s| s.1),
         }
         .into_panel_state(PanelState::new(name))
     }

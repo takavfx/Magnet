@@ -18,6 +18,35 @@ pub struct BrowserTabs {
 }
 
 impl BrowserTabs {
+    pub(crate) fn create_filtered(
+        &mut self, filter: magnet_mcp::TabFilter, window: &mut Window, cx: &mut Context<Self>,
+    ) -> u64 {
+        self.add_page(None, None, window, cx);
+        let tab = &self.tabs[self.active];
+        let mut state = tab.page.read(cx).saved_tab(tab.id);
+        state.location = filter.directory;
+        state.query = filter.query.unwrap_or_default();
+        state.included = filter.included_tag_ids;
+        state.excluded = filter.excluded_tag_ids;
+        state.include_subfolders = filter.include_subfolders;
+        state.selected.clear();
+        tab.page.update(cx, |page, cx| page.restore_tab(&state, window, cx));
+        tab.id
+    }
+
+    pub(crate) fn mcp_tabs(&self, cx: &App) -> Vec<magnet_mcp::TabInfo> {
+        self.saved_tabs(cx).into_iter().map(|tab| magnet_mcp::TabInfo {
+            id: tab.id,
+            active: tab.id == self.active_id(),
+            filter: magnet_mcp::TabFilter {
+                directory: tab.location,
+                query: if tab.query.is_empty() { None } else { Some(tab.query) },
+                included_tag_ids: tab.included,
+                excluded_tag_ids: tab.excluded,
+                include_subfolders: tab.include_subfolders,
+            },
+        }).collect()
+    }
     pub(crate) fn saved_tabs(&self, cx: &App) -> Vec<crate::workspace_state::BrowserTabState> {
         self.tabs
             .iter()
@@ -77,6 +106,15 @@ impl BrowserTabs {
         self.add_page(location, None, window, cx);
     }
 
+    pub(crate) fn reopen(&mut self, state: &crate::workspace_state::BrowserTabState, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_page(None, None, window, cx);
+        self.tabs[self.active].page.update(cx, |page, cx| page.restore_tab(state, window, cx));
+    }
+
+    pub(crate) fn saved_tab(&self, id: u64, cx: &App) -> Option<crate::workspace_state::BrowserTabState> {
+        self.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.page.read(cx).saved_tab(id))
+    }
+
     pub(crate) fn open_file_tab(
         &mut self,
         path: String,
@@ -116,7 +154,10 @@ impl BrowserTabs {
     ) {
         let page = cx.new(|cx| BrowserPage::new(self.core.clone(), window, cx));
         if let Some(file) = file {
-            page.update(cx, |page, cx| page.open_file_location(file, cx));
+            page.update(cx, |page, cx| {
+                page.open_file_location(file, cx);
+                page.focus_files(window, cx);
+            });
         } else if let Some(location) = location {
             page.update(cx, |page, cx| page.open_location(Some(location), cx));
         }
@@ -191,6 +232,12 @@ impl BrowserTabs {
                 .update(cx, |page, cx| page.refresh_tag_metadata(cx));
         }
         cx.notify();
+    }
+
+    pub fn refresh_media_filters(&mut self, cx: &mut Context<Self>) {
+        for tab in &self.tabs {
+            tab.page.update(cx, |page, cx| page.refresh_media_filter(cx));
+        }
     }
 
     pub fn refresh_if_library_changed(&mut self, cx: &mut Context<Self>) {

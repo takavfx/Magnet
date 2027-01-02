@@ -26,6 +26,8 @@ pub(crate) struct BrowserTabState {
     #[serde(default)]
     pub include_subfolders: bool,
     #[serde(default)]
+    pub media_filter: u8,
+    #[serde(default)]
     pub thumbnail_size: Option<f32>,
 }
 

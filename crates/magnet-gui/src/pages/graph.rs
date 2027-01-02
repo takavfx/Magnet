@@ -2,7 +2,7 @@ use super::graph_layout::{self, Edge};
 use crate::pages::browser::{BrowserPage, LocalGraphFilter};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::{
-    ActiveTheme, Disableable, Icon, IconName, Selectable,
+    ActiveTheme, Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonGroup, ButtonVariants},
     menu::{ContextMenuExt, PopupMenuItem},
     resizable::{h_resizable, resizable_panel},
@@ -30,10 +30,7 @@ const CANVAS_THRESHOLD: usize = 300;
 #[derive(Clone, Default)]
 struct NodeVisual {
     degree: usize,
-    tag: Option<i64>,
     folder: Option<String>,
-    cluster: usize,
-    clustered: bool,
 }
 
 fn group_color(key: &str, cx: &App) -> Hsla {
@@ -102,6 +99,7 @@ pub(crate) enum GraphNavigation {
     File(String),
     Folder(String),
     Tag(i64),
+    EditTag(i64),
 }
 
 impl EventEmitter<GraphNavigation> for GraphPage {}
@@ -129,12 +127,15 @@ pub struct GraphPage {
     tags: Vec<Tag>,
     tag_tree: Vec<TagTreeNode>,
     closed_tags: HashSet<i64>,
+    tag_scroll: ScrollHandle,
     filters: Vec<i64>,
     filter_split: crate::filter_split::FilterSplit,
     excluded_tags: Vec<i64>,
+    filter_history: super::filter_history::FilterHistory,
     advanced: bool,
     tag_paths: bool,
     similarity: bool,
+    tags_only: bool,
     scale: f32,
     viewport: Size<Pixels>,
     pan: (f32, f32),
@@ -217,12 +218,15 @@ impl GraphPage {
             tags: vec![],
             tag_tree: vec![],
             closed_tags: HashSet::new(),
+            tag_scroll: ScrollHandle::new(),
             filters: vec![],
             filter_split: crate::filter_split::FilterSplit::new(180.),
             excluded_tags: vec![],
+            filter_history: Default::default(),
             advanced: false,
             tag_paths: false,
             similarity: true,
+            tags_only: false,
             scale: 1.,
             viewport: size(px(600.), px(500.)),
             pan: (0., 0.),
@@ -280,26 +284,63 @@ impl GraphPage {
                 });
                 el.child(div().text_size(px(super::typography(cx).heading as f32)).child(node.label.clone()))
                     .child(format!("Type: {}", node.node_type))
-                    .child(format!("Weight: {}", node.weight))
+                    .child(format!("{}: {}", if self.tags_only && !self.advanced { "Files" } else { "Weight" }, node.weight))
                     .child(format!("Connections: {connections}"))
             })
             .into_any_element()
     }
 
     pub(crate) fn render_file_details(&self, cx: &mut Context<Self>) -> AnyElement {
+        let node = self.selected.and_then(|index| self.visible.get(index))
+            .and_then(|&index| self.data.as_ref()?.nodes.get(index));
+        if let Some(node) = node.filter(|node| node.node_type == "tag") {
+            let id = node.id.strip_prefix("tag:").and_then(|id| id.parse::<i64>().ok());
+            let tag = id.and_then(|id| self.tags.iter().find(|tag| tag.id == id));
+            let connections = self.data.as_ref().map_or(0, |data| data.edges.iter()
+                .filter(|edge| edge.source == node.id || edge.target == node.id).count());
+            return div().id("graph-tag-details").size_full().overflow_y_scroll().p_3().flex().flex_col().gap_2()
+                .child(div().flex().items_start().child(super::tag_chip(&node.label, tag.and_then(|tag| tag.color.as_deref()))))
+                .child("Type: Tag")
+                .child(format!("Linked files: {}", tag.map_or(i64::from(node.weight), |tag| tag.file_link_count)))
+                .child(format!("Connections: {connections}"))
+                .when_some(id, |el, id| el.child(
+                    Button::new("edit-graph-tag").outline().label("Edit in Tag Manager")
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(GraphNavigation::EditTag(id)))),
+                ))
+                .into_any_element();
+        }
+        if let Some(node) = node.filter(|node| !matches!(node.node_type.as_str(), "file" | "symlink")) {
+            let connections = self.data.as_ref().map_or(0, |data| data.edges.iter()
+                .filter(|edge| edge.source == node.id || edge.target == node.id).count());
+            return div().id("graph-node-details").size_full().overflow_y_scroll().p_3().flex().flex_col().gap_2()
+                .child(div().text_size(px(super::typography(cx).heading as f32)).child(node.label.clone()))
+                .child(format!("Type: {}", node.node_type))
+                .child(format!("Weight: {}", node.weight))
+                .child(format!("Connections: {connections}"))
+                .into_any_element();
+        }
         let file = self
             .selected
             .and_then(|index| self.visible.get(index))
             .and_then(|&index| self.data.as_ref()?.nodes.get(index))
             .is_some_and(|node| matches!(node.node_type.as_str(), "file" | "symlink"));
         if file {
-            self.inspector
-                .update(cx, |page, cx| page.render_details(cx))
+            let details = self.inspector.update(cx, |page, cx| page.render_details(cx));
+            let connections = node.map_or(0, |node| self.data.as_ref().map_or(0, |data| {
+                data.edges.iter().filter(|edge| edge.source == node.id || edge.target == node.id).count()
+            }));
+            div().size_full().min_h_0().flex().flex_col()
+                .child(div().px_3().pt_2()
+                    .text_size(px(super::typography(cx).secondary as f32))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("File · {connections} connections")))
+                .child(div().flex_1().min_h_0().child(details))
+                .into_any_element()
         } else {
             div()
                 .size_full()
                 .p_3()
-                .child("Select a file to view its details.")
+                .child("Select a node to view its details.")
                 .into_any_element()
         }
     }
@@ -339,16 +380,43 @@ impl GraphPage {
 
     fn select_node(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected = Some(index);
-        let path = self
+        let node = self
             .visible
             .get(index)
-            .and_then(|&i| self.data.as_ref()?.nodes.get(i))
+            .and_then(|&i| self.data.as_ref()?.nodes.get(i));
+        let path = node
             .filter(|node| node.node_type == "file" || node.node_type == "symlink")
             .and_then(|node| node.id.strip_prefix("path:"))
             .map(str::to_owned);
-        self.inspector
-            .update(cx, |page, cx| page.inspect_file(path, cx));
+        let neighborhood = node.and_then(|node| self.neighborhood(&node.id));
+        self.inspector.update(cx, |page, cx| {
+            if let Some(graph) = neighborhood {
+                page.inspect_graph_node(path, graph, self.tags.clone(), cx);
+            } else {
+                page.inspect_file(path, cx);
+            }
+        });
         cx.notify();
+    }
+
+    fn neighborhood(&self, center: &str) -> Option<GraphData> {
+        let data = self.data.as_ref()?;
+        let center_node = data.nodes.iter().find(|node| node.id == center)?;
+        let edges: Vec<_> = data.edges.iter()
+            .filter(|edge| edge.source == center || edge.target == center)
+            .cloned().collect();
+        let neighbors: HashSet<_> = edges.iter().map(|edge| {
+            if edge.source == center { edge.target.as_str() } else { edge.source.as_str() }
+        }).collect();
+        let mut nodes = vec![center_node.clone()];
+        nodes[0].depth = Some(0);
+        nodes.extend(data.nodes.iter().filter(|node| node.id != center && neighbors.contains(node.id.as_str()))
+            .map(|node| {
+                let mut node = node.clone();
+                node.depth = Some(1);
+                node
+            }));
+        Some(GraphData { analysis_mode: "direct-neighbors".into(), nodes, edges })
     }
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
@@ -389,6 +457,7 @@ impl GraphPage {
             self.data = None;
             self.filters.clear();
             self.excluded_tags.clear();
+            self.filter_history.clear();
             self.closed_tags.clear();
             self.selected = None;
             self.inspector
@@ -480,6 +549,7 @@ impl GraphPage {
         let advanced = self.advanced;
         let tag_paths = self.tag_paths;
         let similarity = self.similarity;
+        let tags_only = self.tags_only;
         let filters = self.filters.clone();
         let excluded = self.excluded_tags.clone();
         let display = self.display.clone();
@@ -490,7 +560,9 @@ impl GraphPage {
         };
         self.loading = true;
         let task = cx.background_executor().spawn(async move {
-            let data = if similarity {
+            let data = if tags_only {
+                core.analyze_tags_graph(None, advanced, &filters, &excluded)
+            } else if similarity {
                 core.analyze_similarity_graph(None, advanced, &filters, &excluded)
             } else if tag_paths {
                 core.analyze_tag_paths_graph(None, advanced, &filters, &excluded)
@@ -561,6 +633,9 @@ impl GraphPage {
                         }
                         this.status = None;
                         this.data = Some(data);
+                        if let Some(index) = this.selected {
+                            this.select_node(index, cx);
+                        }
                         if this.active && this.display.animate_layout {
                             let frames = if previous.is_empty() {
                                 this.layout_frames.clone()
@@ -603,17 +678,25 @@ impl GraphPage {
     }
 
     fn toggle_filter(&mut self, id: i64, cx: &mut Context<Self>) {
+        let before = self.filter_state();
         self.excluded_tags.retain(|v| *v != id);
         if self.filters.contains(&id) {
             self.filters.retain(|v| *v != id);
         } else {
             self.filters.push(id);
         }
+        self.filter_history.record(before, &self.filters, &self.excluded_tags);
         self.analyze(cx);
         cx.notify();
     }
 
     fn set_filter(&mut self, id: i64, exclude: Option<bool>, cx: &mut Context<Self>) {
+        if match exclude {
+            Some(true) => self.excluded_tags.contains(&id),
+            Some(false) => self.filters.contains(&id),
+            None => !self.filters.contains(&id) && !self.excluded_tags.contains(&id),
+        } { return; }
+        let before = self.filter_state();
         self.filters.retain(|v| *v != id);
         self.excluded_tags.retain(|v| *v != id);
         match exclude {
@@ -621,8 +704,24 @@ impl GraphPage {
             Some(false) => self.filters.push(id),
             None => {}
         }
+        self.filter_history.record(before, &self.filters, &self.excluded_tags);
         self.analyze(cx);
         cx.notify();
+    }
+
+    fn filter_state(&self) -> super::filter_history::FilterState {
+        super::filter_history::FilterState::new(&self.filters, &self.excluded_tags)
+    }
+
+    pub(crate) fn filter_history(&mut self, undo: bool, cx: &mut Context<Self>) {
+        let current = self.filter_state();
+        let state = if undo { self.filter_history.undo(current) } else { self.filter_history.redo(current) };
+        if let Some(state) = state {
+            self.filters = state.included;
+            self.excluded_tags = state.excluded;
+            self.analyze(cx);
+            cx.notify();
+        }
     }
 
     fn filter_row(
@@ -650,10 +749,10 @@ impl GraphPage {
             .items_center()
             .gap_1()
             .min_h(super::TAG_TREE_ROW_HEIGHT)
-            .py(px(3.))
+            .py(px(1.))
             .rounded_md()
             .cursor_pointer()
-            .pl(px(8. + 16. * node.depth as f32))
+            .pl(px(8. + 18. * node.depth as f32))
             .pr_2()
             .when(active, |row| row.bg(cx.theme().sidebar_accent))
             .child(super::tag_tree_label(
@@ -662,10 +761,10 @@ impl GraphPage {
                 node.has_children.then_some(expanded),
                 ("graph-tag-toggle", id as u64),
                 false,
-                move |_, _, cx| {
-                    cx.stop_propagation();
+                1.,
+                move |expand_only, cx| {
                     let _ = target.update(cx, |page, cx| {
-                        if !page.closed_tags.remove(&id) {
+                        if !page.closed_tags.remove(&id) && !expand_only {
                             page.closed_tags.insert(id);
                         }
                         cx.notify();
@@ -695,6 +794,20 @@ impl GraphPage {
     fn zoom(&mut self, delta: f32, cx: &mut Context<Self>) {
         self.scale = (self.scale + delta).clamp(0.2, 6.);
         cx.notify();
+    }
+
+    pub(crate) fn menu_zoom(&mut self, command: crate::menu::Command, cx: &mut Context<Self>) {
+        use crate::menu::Command as C;
+        match command {
+            C::GraphZoomIn => self.zoom(0.2, cx),
+            C::GraphZoomOut => self.zoom(-0.2, cx),
+            C::GraphResetZoom => {
+                self.scale = 1.;
+                self.pan = (0., 0.);
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     fn drag_graph(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -783,7 +896,7 @@ impl GraphPage {
     }
 
     fn animate_frames(&mut self, frames: Vec<Vec<(f32, f32)>>, cx: &mut Context<Self>) {
-        let speed = if self.tag_paths { 100 } else { self.display.animation_speed };
+        let speed = if self.tag_paths || self.tags_only { 100 } else { self.display.animation_speed };
         let Some(transition) = LayoutTransition::new(frames, speed) else {
             return;
         };
@@ -864,6 +977,7 @@ fn edge_strength(kind: &str, weight: u32) -> f32 {
         "path" => 0.35,
         "tag-hierarchy" => 0.65,
         "tag-file" => 0.85,
+        "tag-cooccurrence" => (weight as f32).ln_1p().clamp(0.5, 3.),
         _ => 1.,
     }
 }
@@ -879,7 +993,7 @@ struct PreparedGraph {
 fn edge_enabled(kind: &str, settings: &GraphDisplaySettings) -> bool {
     match kind {
         "similarity" => settings.show_similarity,
-        "tag-file" | "tag-hierarchy" => settings.show_tags,
+        "tag-file" | "tag-hierarchy" | "tag-cooccurrence" => settings.show_tags,
         "path" => settings.show_folders,
         _ => true,
     }
@@ -935,6 +1049,11 @@ fn prepare_graph(
         .enumerate()
         .map(|(i, &n)| (data.nodes[n].id.as_str(), i))
         .collect();
+    let tag_counts: HashMap<_, _> = if data.analysis_mode == "tags" {
+        data.nodes.iter().map(|n| (n.id.as_str(), n.weight)).collect()
+    } else {
+        HashMap::new()
+    };
     let edges: Vec<Edge> = data
         .edges
         .iter()
@@ -944,36 +1063,21 @@ fn prepare_graph(
                 *indices.get(e.source.as_str())?,
                 *indices.get(e.target.as_str())?,
                 e.edge_type.clone(),
-                edge_strength(&e.edge_type, e.weight),
+                if e.edge_type == "tag-cooccurrence" && !tag_counts.is_empty() {
+                    // Cosine normalization reduces the pull of very common tags.
+                    let a = *tag_counts.get(e.source.as_str()).unwrap_or(&0) as f32;
+                    let b = *tag_counts.get(e.target.as_str()).unwrap_or(&0) as f32;
+                    (e.weight as f32 / (a * b).sqrt().max(1.) * 3.).clamp(0.1, 3.)
+                } else {
+                    edge_strength(&e.edge_type, e.weight)
+                },
             ))
         })
         .collect();
     let mut visuals = vec![NodeVisual::default(); visible.len()];
-    let mut tag_counts: HashMap<i64, usize> = HashMap::new();
     for (a, b, _, _) in &edges {
         visuals[*a].degree += 1;
         visuals[*b].degree += 1;
-    }
-    // Color groups remain available when tag links or tag nodes are hidden.
-    for e in data.edges.iter().filter(|e| e.edge_type == "tag-file") {
-        for tag in [&e.source, &e.target] {
-            if let Some(id) = tag.strip_prefix("tag:").and_then(|v| v.parse::<i64>().ok()) {
-                *tag_counts.entry(id).or_default() += 1;
-            }
-        }
-    }
-    for e in data.edges.iter().filter(|e| e.edge_type == "tag-file") {
-        for (tag, file) in [(&e.source, &e.target), (&e.target, &e.source)] {
-            if let (Some(id), Some(&file)) = (
-                tag.strip_prefix("tag:").and_then(|v| v.parse::<i64>().ok()),
-                indices.get(file.as_str()),
-            ) {
-                let old = visuals[file].tag;
-                if old.is_none_or(|old| (tag_counts[&id], id) < (tag_counts[&old], old)) {
-                    visuals[file].tag = Some(id);
-                }
-            }
-        }
     }
     for (i, &n) in visible.iter().enumerate() {
         visuals[i].folder = data.nodes[n]
@@ -981,42 +1085,6 @@ fn prepare_graph(
             .strip_prefix("path:")
             .and_then(|p| std::path::Path::new(p).parent())
             .map(|p| p.to_string_lossy().into_owned());
-        visuals[i].cluster = i;
-    }
-    // Weighted label propagation on similarity links produces communities.
-    let mut adjacency = vec![Vec::new(); visible.len()];
-    for edge in data.edges.iter().filter(|e| e.edge_type == "similarity") {
-        if let (Some(&a), Some(&b)) = (
-            indices.get(edge.source.as_str()),
-            indices.get(edge.target.as_str()),
-        ) {
-            let weight = edge_strength(&edge.edge_type, edge.weight);
-            adjacency[a].push((b, weight));
-            adjacency[b].push((a, weight));
-            visuals[a].clustered = true;
-            visuals[b].clustered = true;
-        }
-    }
-    for _ in 0..8 {
-        let mut changed = false;
-        for i in 0..visuals.len() {
-            let mut votes: HashMap<usize, f32> = HashMap::new();
-            for &(j, weight) in &adjacency[i] {
-                *votes.entry(visuals[j].cluster).or_default() += weight;
-            }
-            if let Some((&cluster, _)) = votes
-                .iter()
-                .max_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| b.cmp(a)))
-            {
-                if visuals[i].cluster != cluster {
-                    visuals[i].cluster = cluster;
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
     }
     let (positions, frames) = graph_layout::layout(visible.len(), &edges, settings);
     PreparedGraph {
@@ -1029,6 +1097,15 @@ fn prepare_graph(
 }
 
 impl GraphPage {
+    fn node_size_metric(&self, visible_index: usize) -> usize {
+        if self.tags_only {
+            return self.data.as_ref()
+                .and_then(|data| self.visible.get(visible_index).and_then(|&i| data.nodes.get(i)))
+                .map_or(0, |node| node.weight as usize);
+        }
+        self.visuals.get(visible_index).map_or(0, |v| v.degree)
+    }
+
     fn node_paints(&self, cx: &App) -> Vec<NodePaint> {
         let Some(data) = &self.data else {
             return vec![];
@@ -1059,22 +1136,14 @@ impl GraphPage {
                 let tag = node
                     .id
                     .strip_prefix("tag:")
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .or(visual.tag);
+                    .and_then(|s| s.parse::<i64>().ok());
                 let base = match self.display.color_mode.as_str() {
-                    "tag" => tag
-                        .and_then(|id| tag_colors.get(&id).copied().flatten())
-                        .and_then(|c| super::tag_color(Some(c))),
+                    "tag" => tag.map(|id| {
+                        tag_colors.get(&id).copied().flatten()
+                            .and_then(|c| super::tag_color(Some(c)))
+                            .unwrap_or_else(|| group_color(&format!("tag:{id}"), cx))
+                    }),
                     "folder" => visual.folder.as_deref().map(|f| group_color(f, cx)),
-                    "cluster" if visual.clustered => {
-                        let cluster_id = self
-                            .visible
-                            .get(visual.cluster)
-                            .and_then(|&index| data.nodes.get(index))
-                            .map(|n| n.id.as_str())
-                            .unwrap_or("");
-                        Some(group_color(cluster_id, cx))
-                    }
                     _ => None,
                 }
                 .unwrap_or_else(|| super::graph_node_color(&node.node_type, cx));
@@ -1093,7 +1162,7 @@ impl GraphPage {
                     }
                 };
                 let diameter = self.display.node_size as f32
-                    * (0.8 + 0.28 * (visual.degree as f32).ln_1p()).min(2.8)
+                    * (0.8 + 0.28 * (self.node_size_metric(i) as f32).ln_1p()).min(2.8)
                     + if selected { 3. } else { 0. };
                 NodePaint {
                     color,
@@ -1125,7 +1194,7 @@ impl GraphPage {
             .enumerate()
             .filter_map(|(i, &(px, py))| {
                 let distance = (px * unit - x).hypot(py * unit - y);
-                let degree = self.visuals.get(i).map_or(0, |v| v.degree);
+                let degree = self.node_size_metric(i);
                 let radius = (self.display.node_size as f32
                     * (0.8 + 0.28 * (degree as f32).ln_1p()).min(2.8)
                     / 2.)
@@ -1311,6 +1380,8 @@ impl Render for GraphPage {
                         4
                     } else if highlight && selected.is_some() {
                         5
+                    } else if kind == "tag-cooccurrence" {
+                        (1. + strength * 0.7).clamp(1., 3.) as usize
                     } else if kind == "similarity" {
                         (strength * 1.5).clamp(0., 3.) as usize
                     } else {
@@ -1399,12 +1470,12 @@ impl Render for GraphPage {
                             .outline().compact().multiple(false)
                             .children([
                                 Button::new("all-paths")
-                                    .selected(!self.tag_paths && !self.similarity)
+                                    .selected(!self.tag_paths && !self.similarity && !self.tags_only)
                                     .icon(Icon::default().path("icons/folders.svg"))
                                     .label("All")
                                     .tooltip("All: show the full folder tree and tag links."),
                                 Button::new("tag-paths")
-                                    .selected(self.tag_paths && !self.similarity)
+                                    .selected(self.tag_paths && !self.similarity && !self.tags_only)
                                     .icon(Icon::default().path("icons/tags.svg"))
                                     .label("Tag paths")
                                     .tooltip("Tag paths: show tagged files, their folder paths and tag hierarchy."),
@@ -1413,14 +1484,21 @@ impl Render for GraphPage {
                                     .icon(Icon::default().path("icons/network.svg"))
                                     .label("Similarity")
                                     .tooltip("Similarity: link files by shared tags, giving rarer tags more weight."),
+                                Button::new("tags-only")
+                                    .selected(self.tags_only)
+                                    .icon(Icon::default().path("icons/tags.svg"))
+                                    .label("Tags")
+                                    .tooltip("Tags: show hierarchy and shared-file relationships. Size reflects file count or PageRank."),
                             ])
                             .on_click(cx.listener(|this, selected: &Vec<usize>, _, cx| {
                                 if let Some(&index) = selected.first() {
                                     let tag_paths = index == 1;
                                     let similarity = index == 2;
-                                    if this.tag_paths != tag_paths || this.similarity != similarity {
+                                    let tags_only = index == 3;
+                                    if this.tag_paths != tag_paths || this.similarity != similarity || this.tags_only != tags_only {
                                         this.tag_paths = tag_paths;
                                         this.similarity = similarity;
+                                        this.tags_only = tags_only;
                                         this.analyze(cx);
                                         cx.notify();
                                     }
@@ -1512,14 +1590,14 @@ impl Render for GraphPage {
                     .flex()
                     .flex_shrink_0()
                     .min_w_0()
-                    .h(px(36.))
+                    .h(px(40.))
                     .overflow_x_scroll()
                     .items_center()
                     .gap_2()
                     .px_3()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .child(super::tag_section_label("Tag Filters"))
+                    .child(super::secondary_section_label("Tag Filters"))
                     .children(
                         self.filters.iter().map(|id| (*id, false))
                             .chain(self.excluded_tags.iter().map(|id| (*id, true)))
@@ -1529,6 +1607,26 @@ impl Render for GraphPage {
                                 div().id(("graph-active-filter", id as u64))
                                     .flex().items_center().gap_1().cursor_pointer()
                                     .on_click(cx.listener(move |page, _, _, cx| page.set_filter(id, None, cx)))
+                                    .context_menu({
+                                        let page = cx.entity().downgrade();
+                                        move |menu, _, _| {
+                                            let include = page.clone();
+                                            let exclude = page.clone();
+                                            let clear = page.clone();
+                                            menu.item(PopupMenuItem::new("Include tag").disabled(!excluded)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = include.update(cx, |page, cx| page.set_filter(id, Some(false), cx));
+                                                }))
+                                                .item(PopupMenuItem::new("Exclude tag").disabled(excluded)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = exclude.update(cx, |page, cx| page.set_filter(id, Some(true), cx));
+                                                    }))
+                                                .separator()
+                                                .item(PopupMenuItem::new("Clear tag filter").on_click(move |_, _, cx| {
+                                                    let _ = clear.update(cx, |page, cx| page.set_filter(id, None, cx));
+                                                }))
+                                        }
+                                    })
                                     .child(if excluded { "−" } else { "+" })
                                     .child(super::tag_chip(&tag.name, tag.color.as_deref())
                                         .child(div().pl_1().child("×")))
@@ -1550,12 +1648,27 @@ impl Render for GraphPage {
                         let filters = div()
                                     .id("graph-filters")
                                     .w_full()
-                                    .when(narrow, |el| el.w_full().max_h(px(150.)))
-                                    .overflow_y_scroll()
+                                    .h_full()
+                                    .min_h_0()
+                                    .when(narrow, |el| el.h(px(150.)).flex_shrink_0())
                                     .flex()
                                     .flex_col()
-                                    .child(super::tag_section_label("Tag Filters"))
-                                    .children(
+                                    .child(
+                                        div().flex().items_center().justify_between().gap_1()
+                                            .child(super::tag_section_label("Tag Filters"))
+                                            .child(div().flex().items_center()
+                                                .child(Button::new("undo-graph-filter").ghost().small().icon(IconName::Undo2)
+                                                    .tooltip("Undo tag filter").accessibility_label("Undo tag filter")
+                                                    .disabled(!self.filter_history.can_undo())
+                                                    .on_click(cx.listener(|page, _, _, cx| page.filter_history(true, cx))))
+                                                .child(Button::new("redo-graph-filter").ghost().small().icon(IconName::Redo2)
+                                                    .tooltip("Redo tag filter").accessibility_label("Redo tag filter")
+                                                    .disabled(!self.filter_history.can_redo())
+                                                    .on_click(cx.listener(|page, _, _, cx| page.filter_history(false, cx))))),
+                                    )
+                                    .child(super::tag_tree_scroll(
+                                        "graph-tag-tree-scroll",
+                                        &self.tag_scroll,
                                         super::visible_tag_tree(
                                             self.tag_tree.clone(),
                                             &self.closed_tags,
@@ -1566,8 +1679,8 @@ impl Render for GraphPage {
                                                 self.filter_row(node, expanded, cx)
                                                     .into_any_element()
                                             },
-                                        ),
-                                    );
+                                        ).collect(),
+                                    ));
                         let graph = div()
                                     .on_children_prepainted(move |bounds, _, cx| {
                                         if let Some(bounds) = bounds.first() {

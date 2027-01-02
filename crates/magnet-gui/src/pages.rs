@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod browser_tabs;
 pub mod graph;
+mod filter_history;
 mod graph_layout;
 mod graph_settings;
 mod local_graph;
@@ -41,22 +42,81 @@ pub(crate) fn set_typography(value: &magnet_core::models::settings::TypographySe
 #[derive(gpui_kit::gpui::IntoElement)]
 pub(crate) struct SectionLabel {
     name: &'static str,
-    tag: bool,
+    size: SectionLabelSize,
+}
+
+enum SectionLabelSize {
+    Heading,
+    Panel,
+    Secondary,
 }
 
 pub(crate) fn section_label(name: &'static str) -> SectionLabel {
-    SectionLabel { name, tag: false }
+    SectionLabel { name, size: SectionLabelSize::Heading }
 }
 
 pub(crate) fn tag_section_label(name: &'static str) -> SectionLabel {
-    SectionLabel { name, tag: true }
+    SectionLabel { name, size: SectionLabelSize::Panel }
+}
+
+pub(crate) fn secondary_section_label(name: &'static str) -> SectionLabel {
+    SectionLabel { name, size: SectionLabelSize::Secondary }
+}
+
+pub(crate) fn tag_tree_scroll(
+    id: &'static str,
+    handle: &gpui_kit::gpui::ScrollHandle,
+    rows: Vec<gpui_kit::gpui::AnyElement>,
+) -> gpui_kit::gpui::Div {
+    use gpui_kit::gpui::*;
+    vertical_scroll_area(
+        id,
+        handle,
+        div().pr(px(10.)).pb_2().children(rows),
+    )
+}
+
+pub(crate) fn vertical_scroll_area(
+    id: &'static str,
+    handle: &gpui_kit::gpui::ScrollHandle,
+    content: gpui_kit::gpui::Div,
+) -> gpui_kit::gpui::Div {
+    use gpui_kit::{
+        component::scroll::{Scrollbar, ScrollbarMode},
+        gpui::*,
+    };
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .child(
+            content
+                .size_full()
+                .id(id)
+                .track_scroll(handle)
+                .overflow_y_scroll(),
+        )
+        .child(
+            div().absolute().inset_0().child(
+                Scrollbar::vertical(handle)
+                    .id((id, 1usize))
+                    .viewport_from_layout()
+                    .mode(ScrollbarMode::Always),
+            ),
+        )
 }
 
 impl gpui_kit::gpui::RenderOnce for SectionLabel {
     fn render(self, _: &mut gpui_kit::gpui::Window, cx: &mut gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {
         use gpui_kit::{component::label::Label, gpui::{Styled as _, px}};
         let sizes = typography(cx);
-        Label::new(self.name).text_size(px(if self.tag { sizes.tag } else { sizes.heading } as f32))
+        let size = match self.size {
+            SectionLabelSize::Heading => sizes.heading,
+            SectionLabelSize::Panel => sizes.ui,
+            SectionLabelSize::Secondary => sizes.secondary,
+        };
+        Label::new(self.name).text_size(px(size as f32))
     }
 }
 
@@ -172,16 +232,26 @@ pub(crate) fn toolbar_frame(
     cx: &gpui_kit::gpui::App,
 ) -> impl gpui_kit::gpui::IntoElement {
     use gpui_kit::{
-        component::{ActiveTheme as _, Sizable as _},
+        component::{ActiveTheme as _, Sizable as _, Size},
         gpui::*,
     };
     div()
         .min_w_0()
-        .h(px(40.))
+        .h(px(48.))
         .flex_shrink_0()
         .border_b_1()
         .border_color(cx.theme().border)
-        .child(toolbar.small().w_full().h_full())
+        .child(
+            toolbar
+                .with_size(Size::Medium)
+                .w_full()
+                .h_full()
+                .min_h_0()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .text_size(px(typography(cx).ui as f32)),
+        )
 }
 
 /// Render library tags consistently with the Kit's Tag component.
@@ -255,6 +325,62 @@ impl gpui_kit::gpui::RenderOnce for TagChip {
 
 pub(crate) const TAG_TREE_ROW_HEIGHT: gpui_kit::gpui::Pixels = gpui_kit::gpui::px(24.);
 
+#[derive(gpui_kit::gpui::IntoElement)]
+pub(crate) struct TreeToggle {
+    id: gpui_kit::gpui::ElementId,
+    expanded: Option<bool>,
+    toggle: std::rc::Rc<dyn Fn(bool, &mut gpui_kit::gpui::App)>,
+}
+
+pub(crate) fn tree_toggle(
+    id: impl Into<gpui_kit::gpui::ElementId>,
+    expanded: Option<bool>,
+    toggle: impl Fn(bool, &mut gpui_kit::gpui::App) + 'static,
+) -> TreeToggle {
+    TreeToggle { id: id.into(), expanded, toggle: std::rc::Rc::new(toggle) }
+}
+
+impl gpui_kit::gpui::RenderOnce for TreeToggle {
+    fn render(self, window: &mut gpui_kit::gpui::Window, cx: &mut gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {
+        use gpui_kit::gpui::*;
+        use gpui_kit::component::{Icon, IconName, Sizable as _};
+        use gpui_kit::prelude::FluentBuilder as _;
+        use std::{cell::Cell, rc::Rc, time::Duration};
+        let state = window.use_keyed_state(self.id.clone(), cx, |_, _| {
+            (Rc::new(Cell::new(None::<Bounds<Pixels>>)), Rc::new(Cell::new(false)))
+        });
+        let (bounds, pending) = state.read(cx).clone();
+        let measure = bounds.clone();
+        let click = self.toggle.clone();
+        let expand = self.toggle.clone();
+        div().id(self.id).test_support().relative().w(px(20.)).h(px(20.)).flex_shrink_0()
+            .flex().items_center().justify_center().text_size(px(17.))
+            .when(self.expanded.is_some(), |el| el.cursor_pointer()
+                .on_click(move |_, _, cx| { cx.stop_propagation(); click(false, cx); }))
+            .when(self.expanded == Some(false), |el| el.on_mouse_move(move |_, window, cx| {
+                if !cx.has_active_drag() || pending.replace(true) { return; }
+                let bounds = bounds.clone();
+                let pending = pending.clone();
+                let expand = expand.clone();
+                window.spawn(cx, async move |cx| {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    pending.set(false);
+                    let _ = cx.update(|window, cx| {
+                        if cx.has_active_drag() && bounds.get().is_some_and(|b| b.contains(&window.mouse_position())) {
+                            expand(true, cx);
+                        }
+                    });
+                }).detach();
+            }))
+            .when_some(self.expanded, |el, expanded| el.child(
+                Icon::new(if expanded { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .with_size(px(16.))
+            ))
+            .child(canvas(move |bounds, _, _| { measure.set(Some(bounds)); }, |_, _, _, _| {})
+                .absolute().inset_0())
+    }
+}
+
 /// Shared presentation for tag tree rows in the sidebar and Tag Manager.
 pub(crate) fn tag_tree_label(
     name: &str,
@@ -262,17 +388,13 @@ pub(crate) fn tag_tree_label(
     expanded: Option<bool>,
     toggle_id: impl Into<gpui_kit::gpui::ElementId>,
     icons_only: bool,
-    on_toggle: impl Fn(
-        &gpui_kit::gpui::ClickEvent,
-        &mut gpui_kit::gpui::Window,
-        &mut gpui_kit::gpui::App,
-    ) + 'static,
+    scale: f32,
+    on_toggle: impl Fn(bool, &mut gpui_kit::gpui::App) + 'static,
 ) -> impl gpui_kit::gpui::IntoElement {
-    use gpui_kit::TestSupportExt as _;
-    use gpui_kit::component::Icon;
+    use gpui_kit::component::{Icon, Sizable as _};
     use gpui_kit::gpui::*;
     use gpui_kit::prelude::FluentBuilder as _;
-    let icon = Icon::default().path("icons/tags.svg");
+    let icon = Icon::default().path("icons/tags.svg").with_size(px(16. * scale.min(1.5)));
     let icon = if let Some(color) = tag_color(color) {
         icon.text_color(color)
     } else {
@@ -282,25 +404,12 @@ pub(crate) fn tag_tree_label(
         .flex()
         .items_center()
         .gap_1()
+        .text_size(px(12. * scale))
         .when(!icons_only, |row| {
-            row.child(
-                div()
-                    .id(toggle_id)
-                    .w(px(16.))
-                    .flex_shrink_0()
-                    .when(expanded.is_some(), |toggle| {
-                        toggle.cursor_pointer().on_click(on_toggle)
-                    })
-                    .child(match expanded {
-                        Some(true) => "▾",
-                        Some(false) => "▸",
-                        None => " ",
-                    })
-                    .test_support(),
-            )
+            row.child(tree_toggle(toggle_id, expanded, on_toggle))
         })
         .child(icon)
-        .when(!icons_only, |row| row.child(tag_chip(name, color)))
+        .when(!icons_only, |row| row.child(scaled_tag_chip(name, color, scale)))
 }
 
 pub(crate) fn tag_tree_count(count: i64, color: gpui_kit::gpui::Hsla, cx: &gpui_kit::gpui::App) -> impl gpui_kit::gpui::IntoElement {

@@ -1034,7 +1034,7 @@ fn relink_in_transaction(
         )?;
     }
     tx.execute(
-        "DELETE FROM reanalysis_queue WHERE path = ?1 AND event_kind = 'image_thumbnail'",
+        "DELETE FROM reanalysis_queue WHERE path = ?1 AND event_kind IN ('image_thumbnail', 'video_thumbnail')",
         [&old_key],
     )?;
     tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
